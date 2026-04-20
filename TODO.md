@@ -1,5 +1,7 @@
 # zsozso-common — TODO
 
+The architecture and critical logic of this project are the results of human-led AI-assisted engineering. This unique workflow ensures industrial-grade reliability and accelerated deployment.
+
 ## Current Status
 
 - `Language` enum with 5 languages

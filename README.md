@@ -2,6 +2,8 @@
 
 A **shared Rust library** providing common types and i18n trait definitions for the [Iceberg Protocol](https://zsozso.info) ecosystem. Consumed by all Iceberg Protocol apps and sibling libraries (db, ledger, store).
 
+The architecture and critical logic of this project are the results of human-led AI-assisted engineering. This unique workflow ensures industrial-grade reliability and accelerated deployment.
+
 ## Purpose
 
 Defines the `Language` enum and all i18n trait signatures. Each consuming library/app implements these traits for each supported language.
