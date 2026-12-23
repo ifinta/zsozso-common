@@ -1,11 +1,9 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait StoreUiI18n: I18nLanguage {
     fn save_success(&self) -> &'static str {
         match self.language() {
-            Language::English => "✅ Successfully saved to system wallet!",
             Language::Hungarian => "✅ Sikeres mentés a rendszer-tárcába!",
             Language::French => "✅ Sauvegarde réussie dans le portefeuille système !",
             Language::German => "✅ Erfolgreich in der System-Wallet gespeichert!",
@@ -16,7 +14,6 @@ pub trait StoreUiI18n: I18nLanguage {
 
     fn nothing_to_save(&self) -> &'static str {
         match self.language() {
-            Language::English => "⚠️ Nothing to save (key is empty)!",
             Language::Hungarian => "⚠️ Nincs mit menteni (üres a kulcs)!",
             Language::French => "⚠️ Rien à sauvegarder (la clé est vide) !",
             Language::German => "⚠️ Nichts zu speichern (Schlüssel ist leer)!",
@@ -27,7 +24,6 @@ pub trait StoreUiI18n: I18nLanguage {
 
     fn loading_started(&self) -> &'static str {
         match self.language() {
-            Language::English => "🔍 Loading started...",
             Language::Hungarian => "🔍 Betöltés megkezdése...",
             Language::French => "🔍 Chargement en cours...",
             Language::German => "🔍 Laden gestartet...",
@@ -48,7 +44,6 @@ pub trait StoreUiI18n: I18nLanguage {
 
     fn ui_updated_with_key(&self) -> &'static str {
         match self.language() {
-            Language::English => "✨ UI successfully updated with loaded key.",
             Language::Hungarian => "✨ UI sikeresen frissítve a betöltött kulccsal.",
             Language::French => "✨ Interface mise à jour avec la clé chargée.",
             Language::German => "✨ Oberfläche erfolgreich mit geladenem Schlüssel aktualisiert.",
@@ -59,7 +54,6 @@ pub trait StoreUiI18n: I18nLanguage {
 
     fn btn_save_to_os(&self) -> &'static str {
         match self.language() {
-            Language::English => "💾 Save to OS Wallet",
             Language::Hungarian => "💾 Mentés az OS tárcába",
             Language::French => "💾 Sauvegarder dans le portefeuille OS",
             Language::German => "💾 In OS-Wallet speichern",
@@ -70,7 +64,6 @@ pub trait StoreUiI18n: I18nLanguage {
 
     fn btn_load(&self) -> &'static str {
         match self.language() {
-            Language::English => "🔓 Load",
             Language::Hungarian => "🔓 Betöltés",
             Language::French => "🔓 Charger",
             Language::German => "🔓 Laden",

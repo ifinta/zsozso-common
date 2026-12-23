@@ -1,11 +1,9 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait LogI18n: I18nLanguage {
     fn tab_log(&self) -> &'static str {
         match self.language() {
-            Language::English => "Log",
             Language::Hungarian => "Napló",
             Language::French => "Journal",
             Language::German => "Protokoll",
@@ -16,7 +14,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_refresh(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F504} Refresh",
             Language::Hungarian => "\u{1F504} Frissítés",
             Language::French => "\u{1F504} Rafraîchir",
             Language::German => "\u{1F504} Aktualisieren",
@@ -27,7 +24,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_clear(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F5D1} Clear",
             Language::Hungarian => "\u{1F5D1} Törlés",
             Language::French => "\u{1F5D1} Effacer",
             Language::German => "\u{1F5D1} Löschen",
@@ -38,7 +34,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_save(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F4BE} Save",
             Language::Hungarian => "\u{1F4BE} Mentés",
             Language::French => "\u{1F4BE} Enregistrer",
             Language::German => "\u{1F4BE} Speichern",
@@ -49,7 +44,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_saving(&self) -> &'static str {
         match self.language() {
-            Language::English => "Saving...",
             Language::Hungarian => "Mentés...",
             Language::French => "Enregistrement...",
             Language::German => "Wird gespeichert...",
@@ -60,7 +54,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_save_ok(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{2705} Log saved",
             Language::Hungarian => "\u{2705} Napló mentve",
             Language::French => "\u{2705} Journal enregistré",
             Language::German => "\u{2705} Protokoll gespeichert",
@@ -81,7 +74,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_save_empty(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{26A0}\u{FE0F} Log is empty",
             Language::Hungarian => "\u{26A0}\u{FE0F} A napló üres",
             Language::French => "\u{26A0}\u{FE0F} Le journal est vide",
             Language::German => "\u{26A0}\u{FE0F} Protokoll ist leer",
@@ -92,7 +84,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn btn_dump_gun_db(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F4E6} Dump GUN DB",
             Language::Hungarian => "\u{1F4E6} GUN DB mentés",
             Language::French => "\u{1F4E6} Export GUN DB",
             Language::German => "\u{1F4E6} GUN DB exportieren",
@@ -103,7 +94,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_dumping(&self) -> &'static str {
         match self.language() {
-            Language::English => "Dumping GUN DB...",
             Language::Hungarian => "GUN DB mentése...",
             Language::French => "Export GUN DB en cours...",
             Language::German => "GUN DB wird exportiert...",
@@ -114,7 +104,6 @@ pub trait LogI18n: I18nLanguage {
 
     fn log_dump_ok(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{2705} GUN DB dump saved",
             Language::Hungarian => "\u{2705} GUN DB mentve",
             Language::French => "\u{2705} GUN DB exportée",
             Language::German => "\u{2705} GUN DB exportiert",

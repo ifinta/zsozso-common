@@ -1,17 +1,13 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait CyfI18n: I18nLanguage {
     fn tab_cyf(&self) -> &'static str {
-        match self.language() {
-            _ => "CYF",
-        }
+        "CYF"
     }
 
     fn btn_burn(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F525} Burn",
             Language::Hungarian => "\u{1F525} Égetés",
             Language::French => "\u{1F525} Brûler",
             Language::German => "\u{1F525} Verbrennen",
@@ -22,7 +18,6 @@ pub trait CyfI18n: I18nLanguage {
 
     fn btn_mint(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1FA99} Mint",
             Language::Hungarian => "\u{1FA99} Kibocsátás",
             Language::French => "\u{1FA99} Émettre",
             Language::German => "\u{1FA99} Prägen",

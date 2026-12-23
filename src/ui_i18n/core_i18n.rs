@@ -1,11 +1,9 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait CoreI18n: I18nLanguage {
     fn waiting(&self) -> &'static str {
         match self.language() {
-            Language::English => "Waiting...",
             Language::Hungarian => "Várakozás...",
             Language::French => "En attente...",
             Language::German => "Warten...",
@@ -30,7 +28,6 @@ pub trait CoreI18n: I18nLanguage {
 
     fn btn_cancel(&self) -> &'static str {
         match self.language() {
-            Language::English => "Cancel",
             Language::Hungarian => "Mégse",
             Language::French => "Annuler",
             Language::German => "Abbrechen",
@@ -41,7 +38,6 @@ pub trait CoreI18n: I18nLanguage {
 
     fn btn_close(&self) -> &'static str {
         match self.language() {
-            Language::English => "Close",
             Language::Hungarian => "Bezárás",
             Language::French => "Fermer",
             Language::German => "Schließen",
@@ -51,14 +47,11 @@ pub trait CoreI18n: I18nLanguage {
     }
 
     fn btn_ok(&self) -> &'static str {
-        match self.language() {
-            _ => "OK",
-        }
+        "OK"
     }
 
     fn btn_next(&self) -> &'static str {
         match self.language() {
-            Language::English => "Next",
             Language::Hungarian => "Tovább",
             Language::French => "Suivant",
             Language::German => "Weiter",
@@ -69,7 +62,6 @@ pub trait CoreI18n: I18nLanguage {
 
     fn toast_update_available(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F680} A new version of Zsozso is available!",
             Language::Hungarian => "\u{1F680} A Zsozso új verziója elérhető!",
             Language::French => "\u{1F680} Une nouvelle version de Zsozso est disponible\u{00A0}!",
             Language::German => "\u{1F680} Eine neue Version von Zsozso ist verfügbar!",
@@ -80,7 +72,6 @@ pub trait CoreI18n: I18nLanguage {
 
     fn btn_update_now(&self) -> &'static str {
         match self.language() {
-            Language::English => "Update Now",
             Language::Hungarian => "Frissítés most",
             Language::French => "Mettre à jour",
             Language::German => "Jetzt aktualisieren",
@@ -106,7 +97,6 @@ pub trait CoreI18n: I18nLanguage {
 
     fn tab_settings(&self) -> &'static str {
         match self.language() {
-            Language::English => "Settings",
             Language::Hungarian => "Beállítások",
             Language::French => "Paramètres",
             Language::German => "Einstellungen",

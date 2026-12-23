@@ -1,11 +1,9 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait KeysI18n: I18nLanguage {
     fn no_key_loaded(&self) -> &'static str {
         match self.language() {
-            Language::English => "No key loaded",
             Language::Hungarian => "Nincs kulcs betöltve",
             Language::French => "Aucune clé chargée",
             Language::German => "Kein Schlüssel geladen",
@@ -16,7 +14,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn btn_new_key(&self) -> &'static str {
         match self.language() {
-            Language::English => "✨ New Key",
             Language::Hungarian => "✨ Új Kulcs",
             Language::French => "✨ Nouvelle Clé",
             Language::German => "✨ Neuer Schlüssel",
@@ -27,7 +24,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn btn_import(&self) -> &'static str {
         match self.language() {
-            Language::English => "📥 Import",
             Language::Hungarian => "📥 Import",
             Language::French => "📥 Importer",
             Language::German => "📥 Importieren",
@@ -38,7 +34,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn btn_hide_secret(&self) -> &'static str {
         match self.language() {
-            Language::English => "🙈 Hide",
             Language::Hungarian => "🙈 Elrejtés",
             Language::French => "🙈 Masquer",
             Language::German => "🙈 Verbergen",
@@ -49,7 +44,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn btn_reveal_secret(&self) -> &'static str {
         match self.language() {
-            Language::English => "👁 Reveal",
             Language::Hungarian => "👁 Felfedés",
             Language::French => "👁 Révéler",
             Language::German => "👁 Anzeigen",
@@ -60,7 +54,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn lbl_active_address(&self) -> &'static str {
         match self.language() {
-            Language::English => "Active Address (Public Key):",
             Language::Hungarian => "Aktív Cím (Public Key):",
             Language::French => "Adresse Active (Clé Publique) :",
             Language::German => "Aktive Adresse (Öffentlicher Schlüssel):",
@@ -71,7 +64,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn lbl_import_ph(&self) -> &'static str {
         match self.language() {
-            Language::English => "Import (S...)",
             Language::Hungarian => "Importálás (S...)",
             Language::French => "Importer (S...)",
             Language::German => "Importieren (S...)",
@@ -81,20 +73,15 @@ pub trait KeysI18n: I18nLanguage {
     }
 
     fn net_testnet_label(&self) -> &'static str {
-        match self.language() {
-            _ => "🧪 Testnet ⚠️",
-        }
+        "🧪 Testnet ⚠️"
     }
 
     fn net_mainnet_label(&self) -> &'static str {
-        match self.language() {
-            _ => "Mainnet",
-        }
+        "Mainnet"
     }
 
     fn info_public_key_label(&self) -> &'static str {
         match self.language() {
-            Language::English => "Your Public Key",
             Language::Hungarian => "Publikus Kulcsod",
             Language::French => "Votre Clé Publique",
             Language::German => "Ihr öffentlicher Schlüssel",
@@ -105,7 +92,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn info_no_key(&self) -> &'static str {
         match self.language() {
-            Language::English => "No key loaded. Generate or import one in Settings.",
             Language::Hungarian => "Nincs betöltött kulcs. Generálj vagy importálj egyet a Beállításokban.",
             Language::French => "Aucune clé chargée. Générez ou importez-en une dans les Paramètres.",
             Language::German => "Kein Schlüssel geladen. Generieren oder importieren Sie einen unter Einstellungen.",
@@ -116,7 +102,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn lbl_mainnet_keys(&self) -> &'static str {
         match self.language() {
-            Language::English => "Mainnet Key",
             Language::Hungarian => "Mainnet Kulcs",
             Language::French => "Clé Mainnet",
             Language::German => "Mainnet-Schlüssel",
@@ -127,7 +112,6 @@ pub trait KeysI18n: I18nLanguage {
 
     fn lbl_testnet_keys(&self) -> &'static str {
         match self.language() {
-            Language::English => "Testnet Key",
             Language::Hungarian => "Testnet Kulcs",
             Language::French => "Clé Testnet",
             Language::German => "Testnet-Schlüssel",

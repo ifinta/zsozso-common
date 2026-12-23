@@ -1,11 +1,9 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait QrI18n: I18nLanguage {
     fn btn_scan_qr(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F4F7} Scan QR",
             Language::Hungarian => "\u{1F4F7} QR Szkennelés",
             Language::French => "\u{1F4F7} Scanner QR",
             Language::German => "\u{1F4F7} QR scannen",
@@ -16,7 +14,6 @@ pub trait QrI18n: I18nLanguage {
 
     fn scan_scanning(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F4F7} Scanning...",
             Language::Hungarian => "\u{1F4F7} Szkennelés...",
             Language::French => "\u{1F4F7} Scan en cours...",
             Language::German => "\u{1F4F7} Wird gescannt...",

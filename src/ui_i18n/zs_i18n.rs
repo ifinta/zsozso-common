@@ -1,29 +1,21 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait ZsI18n: I18nLanguage {
     fn tab_zsozso(&self) -> &'static str {
-        match self.language() {
-            _ => "ZS",
-        }
+        "ZS"
     }
 
     fn lbl_xlm_balance(&self) -> &'static str {
-        match self.language() {
-            _ => "XLM",
-        }
+        "XLM"
     }
 
     fn lbl_zsozso_balance(&self) -> &'static str {
-        match self.language() {
-            _ => "ZSOZSO",
-        }
+        "ZSOZSO"
     }
 
     fn lbl_locked_zsozso(&self) -> &'static str {
         match self.language() {
-            Language::English => "Locked ZSOZSO",
             Language::Hungarian => "Zárolt ZSOZSO",
             Language::French => "ZSOZSO verrouillé",
             Language::German => "Gesperrtes ZSOZSO",
@@ -34,7 +26,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn btn_lock(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F512} Lock",
             Language::Hungarian => "\u{1F512} Zárolás",
             Language::French => "\u{1F512} Verrouiller",
             Language::German => "\u{1F512} Sperren",
@@ -45,7 +36,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn btn_unlock(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F513} Unlock",
             Language::Hungarian => "\u{1F513} Feloldás",
             Language::French => "\u{1F513} Déverrouiller",
             Language::German => "\u{1F513} Entsperren",
@@ -56,7 +46,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn btn_refresh_balances(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F504} Refresh",
             Language::Hungarian => "\u{1F504} Frissítés",
             Language::French => "\u{1F504} Rafraîchir",
             Language::German => "\u{1F504} Aktualisieren",
@@ -67,7 +56,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn zs_fetching_balances(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F504} Fetching balances...",
             Language::Hungarian => "\u{1F504} Egyenlegek lekérése...",
             Language::French => "\u{1F504} Récupération des soldes...",
             Language::German => "\u{1F504} Salden werden abgerufen...",
@@ -78,7 +66,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn zs_mainnet_only(&self) -> &'static str {
         match self.language() {
-            Language::English => "ZSOZSO is only available on Mainnet. Switch to Mainnet in Settings.",
             Language::Hungarian => "A ZSOZSO csak Mainnet-en elérhető. Válts Mainnet-re a Beállításokban.",
             Language::French => "ZSOZSO n'est disponible que sur Mainnet. Basculez vers Mainnet dans les Paramètres.",
             Language::German => "ZSOZSO ist nur auf Mainnet verfügbar. Wechseln Sie zu Mainnet in den Einstellungen.",
@@ -89,7 +76,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn zs_no_key(&self) -> &'static str {
         match self.language() {
-            Language::English => "Load a key first in Settings.",
             Language::Hungarian => "Előbb tölts be egy kulcsot a Beállításokban.",
             Language::French => "Chargez d'abord une clé dans les Paramètres.",
             Language::German => "Laden Sie zuerst einen Schlüssel in den Einstellungen.",
@@ -100,7 +86,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn zs_locking(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F512} Locking ZSOZSO...",
             Language::Hungarian => "\u{1F512} ZSOZSO zárolása...",
             Language::French => "\u{1F512} Verrouillage de ZSOZSO...",
             Language::German => "\u{1F512} ZSOZSO wird gesperrt...",
@@ -111,7 +96,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn zs_unlocking(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F513} Unlocking ZSOZSO...",
             Language::Hungarian => "\u{1F513} ZSOZSO feloldása...",
             Language::French => "\u{1F513} Déverrouillage de ZSOZSO...",
             Language::German => "\u{1F513} ZSOZSO wird entsperrt...",
@@ -162,7 +146,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn zs_invalid_amount(&self) -> &'static str {
         match self.language() {
-            Language::English => "Please enter a valid amount.",
             Language::Hungarian => "Kérlek, adj meg egy érvényes összeget.",
             Language::French => "Veuillez entrer un montant valide.",
             Language::German => "Bitte geben Sie einen gültigen Betrag ein.",
@@ -173,7 +156,6 @@ pub trait ZsI18n: I18nLanguage {
 
     fn lbl_amount(&self) -> &'static str {
         match self.language() {
-            Language::English => "Amount",
             Language::Hungarian => "Összeg",
             Language::French => "Montant",
             Language::German => "Betrag",

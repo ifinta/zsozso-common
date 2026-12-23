@@ -1,11 +1,9 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait SssI18n: I18nLanguage {
     fn sss_modal_title(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F512} Recovery Shares",
             Language::Hungarian => "\u{1F512} Visszaállítási részletek",
             Language::French => "\u{1F512} Parts de récupération",
             Language::German => "\u{1F512} Wiederherstellungsanteile",
@@ -16,7 +14,6 @@ pub trait SssI18n: I18nLanguage {
 
     fn sss_modal_description(&self) -> &'static str {
         match self.language() {
-            Language::English => "Distribute these shares to your trusted nodes. Any 3 of 7 can reconstruct your brain-secret.",
             Language::Hungarian => "Oszd el ezeket a részleteket a megbízható csomópontjaid között. Bármely 3 a 7-ből elegendő az agy-titok visszaállításához.",
             Language::French => "Distribuez ces parts à vos nœuds de confiance. 3 parts sur 7 suffisent pour reconstituer votre secret.",
             Language::German => "Verteile diese Anteile an deine vertrauenswürdigen Knoten. 3 von 7 genügen zur Wiederherstellung deines Geheimnisses.",
@@ -37,7 +34,6 @@ pub trait SssI18n: I18nLanguage {
 
     fn btn_copy_share(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F4CB} Copy",
             Language::Hungarian => "\u{1F4CB} Másolás",
             Language::French => "\u{1F4CB} Copier",
             Language::German => "\u{1F4CB} Kopieren",
@@ -48,7 +44,6 @@ pub trait SssI18n: I18nLanguage {
 
     fn sss_share_copied(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{2705} Copied!",
             Language::Hungarian => "\u{2705} Másolva!",
             Language::French => "\u{2705} Copié !",
             Language::German => "\u{2705} Kopiert!",

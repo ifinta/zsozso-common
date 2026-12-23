@@ -1,11 +1,9 @@
 use crate::Language;
 use super::I18nLanguage;
 
-#[allow(async_fn_in_trait)]
 pub trait MlmI18n: I18nLanguage {
     fn tab_networking(&self) -> &'static str {
         match self.language() {
-            Language::English => "Network",
             Language::Hungarian => "Hálózat",
             Language::French => "Réseau",
             Language::German => "Netzwerk",
@@ -16,7 +14,6 @@ pub trait MlmI18n: I18nLanguage {
 
     fn lbl_parents(&self) -> &'static str {
         match self.language() {
-            Language::English => "Parents",
             Language::Hungarian => "Szülők",
             Language::French => "Parents",
             Language::German => "Eltern",
@@ -27,7 +24,6 @@ pub trait MlmI18n: I18nLanguage {
 
     fn lbl_workers(&self) -> &'static str {
         match self.language() {
-            Language::English => "Workers",
             Language::Hungarian => "Munkatársak",
             Language::French => "Travailleurs",
             Language::German => "Arbeiter",
@@ -38,7 +34,6 @@ pub trait MlmI18n: I18nLanguage {
 
     fn btn_new_worker(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{2795} New",
             Language::Hungarian => "\u{2795} Új",
             Language::French => "\u{2795} Nouveau",
             Language::German => "\u{2795} Neu",
@@ -49,7 +44,6 @@ pub trait MlmI18n: I18nLanguage {
 
     fn network_no_key(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{26A0}\u{FE0F} Load a key first (Settings tab).",
             Language::Hungarian => "\u{26A0}\u{FE0F} Előbb tölts be egy kulcsot (Beállítások fül).",
             Language::French => "\u{26A0}\u{FE0F} Chargez d'abord une clé (onglet Paramètres).",
             Language::German => "\u{26A0}\u{FE0F} Laden Sie zuerst einen Schlüssel (Tab Einstellungen).",
@@ -79,14 +73,11 @@ pub trait MlmI18n: I18nLanguage {
     }
 
     fn btn_ping(&self) -> &'static str {
-        match self.language() {
-            _ => "\u{1F3D3} Ping",
-        }
+        "\u{1F3D3} Ping"
     }
 
     fn ping_calling(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{1F4E1} Calling contract...",
             Language::Hungarian => "\u{1F4E1} Szerződés hívása...",
             Language::French => "\u{1F4E1} Appel du contrat...",
             Language::German => "\u{1F4E1} Vertrag wird aufgerufen...",
@@ -105,7 +96,6 @@ pub trait MlmI18n: I18nLanguage {
 
     fn ping_no_key(&self) -> &'static str {
         match self.language() {
-            Language::English => "\u{26A0}\u{FE0F} Load a key first (Settings tab).",
             Language::Hungarian => "\u{26A0}\u{FE0F} Előbb tölts be egy kulcsot (Beállítások fül).",
             Language::French => "\u{26A0}\u{FE0F} Chargez d'abord une clé (onglet Paramètres).",
             Language::German => "\u{26A0}\u{FE0F} Laden Sie zuerst einen Schlüssel (Tab Einstellungen).",
