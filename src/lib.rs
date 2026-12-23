@@ -4,6 +4,8 @@ mod ledger_i18n;
 mod store_i18n;
 mod sc_i18n;
 pub mod ui_i18n;
+#[cfg(feature = "ui")]
+pub mod ui;
 
 pub use i18n::Language;
 pub use db_i18n::DbI18n;
