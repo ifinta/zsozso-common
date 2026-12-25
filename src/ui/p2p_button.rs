@@ -8,7 +8,11 @@
 //! to an in-foreground two-device QR handshake using inline SVG QR codes and
 //! `window.__qr_scanner_bridge.scan()`.
 
+use std::io::{Read, Write};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dioxus::prelude::*;
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use js_sys::{Array, Function, JSON, Promise, Reflect};
 use qrcode::{EcLevel, QrCode, render::svg};
 use serde::{Deserialize, Serialize};
@@ -20,6 +24,8 @@ use crate::Language;
 use crate::ui_i18n::{I18nLanguage, P2pI18n};
 
 const SIGNAL_PREFIX: &str = "ZSOZSO_RTC:";
+const COMPRESSED_SIGNAL_PREFIX: &str = "ZSOZSO_RTCZ:";
+const MAX_DECOMPRESSED_SIGNAL_BYTES: usize = 64 * 1024;
 const LOG_CHUNK_SIZE: usize = 100;
 const GUNDB_CHUNK_SIZE: usize = 20;
 const KNOWN_LOG_BRIDGES: [&str; 3] = ["__admin_log", "__gun_connect_log", "__proof_of_zsozso_log"];
@@ -337,12 +343,59 @@ struct PendingTx {
     sent_ids: Vec<Value>,
 }
 
+fn encode_qr_payload(raw: &str) -> String {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    if encoder.write_all(raw.as_bytes()).is_err() {
+        return raw.to_string();
+    }
+    let Ok(compressed) = encoder.finish() else {
+        return raw.to_string();
+    };
+    let encoded = format!("{}{}", COMPRESSED_SIGNAL_PREFIX, URL_SAFE_NO_PAD.encode(compressed));
+    if encoded.len() < raw.len() {
+        encoded
+    } else {
+        raw.to_string()
+    }
+}
+
+fn decode_handshake_payload(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if let Some(b64) = trimmed.strip_prefix(COMPRESSED_SIGNAL_PREFIX) {
+        let compressed = URL_SAFE_NO_PAD
+            .decode(b64.as_bytes())
+            .map_err(|e| format!("invalid base64url QR payload: {}", e))?;
+        let decoder = DeflateDecoder::new(compressed.as_slice());
+        let mut limited = decoder.take((MAX_DECOMPRESSED_SIGNAL_BYTES + 1) as u64);
+        let mut inflated = Vec::new();
+        limited
+            .read_to_end(&mut inflated)
+            .map_err(|e| format!("invalid deflate QR payload: {}", e))?;
+        if inflated.len() > MAX_DECOMPRESSED_SIGNAL_BYTES {
+            return Err("decompressed QR payload exceeds 64 KB limit".to_string());
+        }
+        let decoded = String::from_utf8(inflated)
+            .map_err(|e| format!("decompressed QR payload is not valid UTF-8: {}", e))?;
+        if !decoded.starts_with(SIGNAL_PREFIX) {
+            return Err(format!("decompressed QR payload missing {} prefix", SIGNAL_PREFIX));
+        }
+        Ok(decoded)
+    } else if trimmed.starts_with(SIGNAL_PREFIX) {
+        Ok(trimmed.to_string())
+    } else {
+        Err(format!("missing {} or {} prefix", SIGNAL_PREFIX, COMPRESSED_SIGNAL_PREFIX))
+    }
+}
+
 fn classify_clipboard(raw: &str, own_id: &str) -> ClipboardKind {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return ClipboardKind::Empty;
     }
-    let Some(json) = trimmed.strip_prefix(SIGNAL_PREFIX) else {
+    let Ok(decoded) = decode_handshake_payload(trimmed) else {
+        return ClipboardKind::Unknown;
+    };
+    let Some(json) = decoded.strip_prefix(SIGNAL_PREFIX) else {
         return ClipboardKind::Unknown;
     };
     let Ok(parsed) = serde_json::from_str::<RtcSignalPayload>(json) else {
@@ -650,6 +703,18 @@ async fn import_gun_graph(nodes: &[(String, Value)]) -> Result<usize, String> {
     Ok(val.as_f64().unwrap_or(0.0) as usize)
 }
 
+fn preload_qr_scanner() {
+    if let Ok((bridge, func)) = global_bridge_method("__qr_scanner_bridge", "preload") {
+        if let Ok(val) = func.call0(&bridge) {
+            if let Ok(promise) = val.dyn_into::<Promise>() {
+                spawn(async move {
+                    let _ = JsFuture::from(promise).await;
+                });
+            }
+        }
+    }
+}
+
 async fn scan_qr_code() -> Result<String, String> {
     let (bridge, func) = global_bridge_method("__qr_scanner_bridge", "scan")?;
     let promise: Promise = func
@@ -665,12 +730,20 @@ async fn scan_qr_code() -> Result<String, String> {
 fn render_qr_svg(data: &str) -> Result<String, String> {
     let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::L)
         .map_err(|e| e.to_string())?;
-    Ok(code
+    let raw_svg = code
         .render::<svg::Color>()
-        .min_dimensions(220, 220)
-        .max_dimensions(300, 300)
+        .min_dimensions(280, 280)
+        .max_dimensions(340, 340)
         .quiet_zone(true)
-        .build())
+        .build();
+    let style_attr = "style=\"width: 100%; max-width: 320px; height: auto; display: block;\" ";
+    let attrs = if raw_svg.contains("shape-rendering=") {
+        format!("<svg {}", style_attr)
+    } else {
+        format!("<svg shape-rendering=\"crispEdges\" {}", style_attr)
+    };
+    let enhanced = raw_svg.replacen("<svg ", &attrs, 1);
+    Ok(enhanced)
 }
 
 async fn read_clipboard() -> Result<String, String> {
@@ -1186,7 +1259,11 @@ pub fn P2pConnectButton(
                         checked: use_qr_val,
                         disabled: is_busy,
                         onchange: move |evt| {
-                            use_qr.set(evt.checked());
+                            let enabled = evt.checked();
+                            use_qr.set(enabled);
+                            if enabled {
+                                preload_qr_scanner();
+                            }
                         }
                     }
                     "{i18n.p2p_chk_use_qr()}"
@@ -1217,6 +1294,7 @@ pub fn P2pConnectButton(
                         qr_raw.set(String::new());
                         qr_error.set(None);
                         qr_modal_open.set(true);
+                        preload_qr_scanner();
                     } else {
                         spawn(async move {
                             busy.set(true);
@@ -1290,7 +1368,14 @@ pub fn P2pConnectButton(
                                 style: "width: 100%; padding: 11px 16px; background: #6f42c1; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
                                 disabled: is_busy,
                                 onclick: move |_| {
-                                    let offer = modal_clip_text.read().clone();
+                                    let offer_raw = modal_clip_text.read().clone();
+                                    let offer = match decode_handshake_payload(&offer_raw) {
+                                        Ok(decoded) => decoded,
+                                        Err(e) => {
+                                            modal_error.set(Some(ModalError::AnswerError(e)));
+                                            return;
+                                        }
+                                    };
                                     let use_mycelium = *prefer_mycelium_v6.read();
                                     // Synchronously invoke ClipboardItem Promise write inside click gesture (iOS Safari fix).
                                     let copy_call = start_and_copy_call(
@@ -1340,7 +1425,14 @@ pub fn P2pConnectButton(
                                 style: "width: 100%; padding: 11px 16px; background: #198754; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
                                 disabled: is_busy,
                                 onclick: move |_| {
-                                    let answer = modal_clip_text.read().clone();
+                                    let answer_raw = modal_clip_text.read().clone();
+                                    let answer = match decode_handshake_payload(&answer_raw) {
+                                        Ok(decoded) => decoded,
+                                        Err(e) => {
+                                            modal_error.set(Some(ModalError::ConnectError(e)));
+                                            return;
+                                        }
+                                    };
                                     // Synchronously wipe the single-use Answer inside the click gesture.
                                     let clear_promise = web_sys::window()
                                         .map(|w| w.navigator().clipboard().write_text(""));
@@ -1474,7 +1566,7 @@ pub fn P2pConnectButton(
         // In-foreground QR Code handshake modal (two-device P2P without background freeze)
         if *qr_modal_open.read() {
             div { style: "position: fixed; inset: 0; background: rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: center; z-index: 2550; padding: 16px; box-sizing: border-box;",
-                div { style: "background: white; border-radius: 12px; padding: 24px; max-width: 360px; width: 100%; box-shadow: 0 8px 32px rgba(0,0,0,0.3); text-align: center; display: flex; flex-direction: column; gap: 12px;",
+                div { style: "background: white; border-radius: 12px; padding: 20px; max-width: 380px; width: 100%; box-shadow: 0 8px 32px rgba(0,0,0,0.3); text-align: center; display: flex; flex-direction: column; gap: 12px; color-scheme: light;",
                     h3 { style: "margin: 0; font-size: 1.05em; color: #333;", "{i18n.p2p_qr_modal_title()}" }
 
                     if current_qr_step == QrModalStep::OfferQr {
@@ -1489,7 +1581,7 @@ pub fn P2pConnectButton(
 
                     if !qr_svg.read().is_empty() {
                         div {
-                            style: "display: inline-block; margin: 0 auto; padding: 10px; background: white; border: 1px solid #dee2e6; border-radius: 10px;",
+                            style: "width: 100%; max-width: 348px; margin: 0 auto; display: flex; justify-content: center; padding: 14px; background: #ffffff; border: 1px solid #dee2e6; border-radius: 10px; box-sizing: border-box; color-scheme: light;",
                             dangerous_inner_html: "{qr_svg}",
                         }
                     } else if !qr_raw.read().is_empty() {
@@ -1520,7 +1612,8 @@ pub fn P2pConnectButton(
                                         qr_raw.set(String::new());
                                         match call_async_string_with_opt("createOffer", None, use_mycelium).await {
                                             Ok(offer) => {
-                                                match render_qr_svg(&offer) {
+                                                let qr_payload = encode_qr_payload(&offer);
+                                                match render_qr_svg(&qr_payload) {
                                                     Ok(svg_markup) => qr_svg.set(svg_markup),
                                                     Err(e) => {
                                                         qr_raw.set(offer);
@@ -1557,23 +1650,31 @@ pub fn P2pConnectButton(
                                         match scan_qr_code().await {
                                             Ok(scanned) => {
                                                 let own_id = read_sender_id();
-                                                if classify_clipboard(&scanned, &own_id) != ClipboardKind::ForeignOffer {
-                                                    qr_error.set(Some(ModalError::ScanError("expected peer Offer QR".to_string())));
-                                                } else {
-                                                    match call_async_string_with_opt("acceptOffer", Some(&scanned), use_mycelium).await {
-                                                        Ok(answer) => {
-                                                            match render_qr_svg(&answer) {
-                                                                Ok(svg_markup) => qr_svg.set(svg_markup),
+                                                match decode_handshake_payload(&scanned) {
+                                                    Err(e) => {
+                                                        qr_error.set(Some(ModalError::ScanError(e)));
+                                                    }
+                                                    Ok(decoded) => {
+                                                        if classify_clipboard(&decoded, &own_id) != ClipboardKind::ForeignOffer {
+                                                            qr_error.set(Some(ModalError::ScanError("expected peer Offer QR".to_string())));
+                                                        } else {
+                                                            match call_async_string_with_opt("acceptOffer", Some(&decoded), use_mycelium).await {
+                                                                Ok(answer) => {
+                                                                    let qr_payload = encode_qr_payload(&answer);
+                                                                    match render_qr_svg(&qr_payload) {
+                                                                        Ok(svg_markup) => qr_svg.set(svg_markup),
+                                                                        Err(e) => {
+                                                                            qr_raw.set(answer);
+                                                                            qr_error.set(Some(ModalError::QrError(e)));
+                                                                        }
+                                                                    }
+                                                                    qr_step.set(QrModalStep::AnswerQr);
+                                                                    status_msg.set(Some(StatusMessage::QrAnswerShown));
+                                                                }
                                                                 Err(e) => {
-                                                                    qr_raw.set(answer);
-                                                                    qr_error.set(Some(ModalError::QrError(e)));
+                                                                    qr_error.set(Some(ModalError::AnswerError(e)));
                                                                 }
                                                             }
-                                                            qr_step.set(QrModalStep::AnswerQr);
-                                                            status_msg.set(Some(StatusMessage::QrAnswerShown));
-                                                        }
-                                                        Err(e) => {
-                                                            qr_error.set(Some(ModalError::AnswerError(e)));
                                                         }
                                                     }
                                                 }
@@ -1608,21 +1709,28 @@ pub fn P2pConnectButton(
                                         match scan_qr_code().await {
                                             Ok(scanned) => {
                                                 let own_id = read_sender_id();
-                                                if classify_clipboard(&scanned, &own_id) != ClipboardKind::ForeignAnswer {
-                                                    qr_error.set(Some(ModalError::ScanError("expected peer Answer QR".to_string())));
-                                                } else {
-                                                    match call_accept_answer(&scanned).await {
-                                                        Ok(()) => {
-                                                            qr_modal_open.set(false);
-                                                            let msg = if *sync_mode.read() == SyncMode::GunDb {
-                                                                StatusMessage::GunDbAnswerAccepted
-                                                            } else {
-                                                                StatusMessage::AnswerAccepted
-                                                            };
-                                                            status_msg.set(Some(msg));
-                                                        }
-                                                        Err(e) => {
-                                                            qr_error.set(Some(ModalError::ConnectError(e)));
+                                                match decode_handshake_payload(&scanned) {
+                                                    Err(e) => {
+                                                        qr_error.set(Some(ModalError::ScanError(e)));
+                                                    }
+                                                    Ok(decoded) => {
+                                                        if classify_clipboard(&decoded, &own_id) != ClipboardKind::ForeignAnswer {
+                                                            qr_error.set(Some(ModalError::ScanError("expected peer Answer QR".to_string())));
+                                                        } else {
+                                                            match call_accept_answer(&decoded).await {
+                                                                Ok(()) => {
+                                                                    qr_modal_open.set(false);
+                                                                    let msg = if *sync_mode.read() == SyncMode::GunDb {
+                                                                        StatusMessage::GunDbAnswerAccepted
+                                                                    } else {
+                                                                        StatusMessage::AnswerAccepted
+                                                                    };
+                                                                    status_msg.set(Some(msg));
+                                                                }
+                                                                Err(e) => {
+                                                                    qr_error.set(Some(ModalError::ConnectError(e)));
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1729,8 +1837,126 @@ mod tests {
         let sample = r#"ZSOZSO_RTC:{"type":"offer","senderId":"abc-123","sdp":"v=0\r\no=- 1 1 IN IP4 127.0.0.1"}"#;
         let svg = render_qr_svg(sample).expect("valid offer should encode as SVG QR");
         assert!(svg.contains("<svg") && svg.contains("</svg>"));
+        assert_eq!(
+            svg.matches("shape-rendering=").count(),
+            1,
+            "SVG must not contain duplicate shape-rendering attributes: {}",
+            svg
+        );
+        assert!(svg.contains("max-width: 320px"));
         let oversize = "x".repeat(4000);
         assert!(render_qr_svg(&oversize).is_err());
+    }
+
+    fn realistic_sdp_offer() -> String {
+        let sdp = concat!(
+            "v=0\r\n",
+            "o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "t=0 0\r\n",
+            "a=group:BUNDLE 0\r\n",
+            "a=extmap-allow-mixed\r\n",
+            "a=msid-semantic: WMS\r\n",
+            "m=application 56789 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+            "c=IN IP4 192.168.1.42\r\n",
+            "a=candidate:2837465190 1 udp 2122260223 192.168.1.42 56789 typ host generation 0 network-id 1 network-cost 10\r\n",
+            "a=candidate:1928374650 1 udp 2122194687 fd00::abcd:1234:5678:90ef 56790 typ host generation 0 network-id 2 network-cost 10\r\n",
+            "a=candidate:3847561920 1 udp 2122129151 412:ab34:cd56:ef78:1234:5678:9abc:def0 56791 typ host generation 0 network-id 3 network-cost 50\r\n",
+            "a=candidate:1122334455 1 tcp 1518280447 192.168.1.42 9 typ host tcptype active generation 0 network-id 1 network-cost 10\r\n",
+            "a=candidate:2233445566 1 tcp 1518214911 fd00::abcd:1234:5678:90ef 9 typ host tcptype active generation 0 network-id 2 network-cost 10\r\n",
+            "a=candidate:3344556677 1 udp 2122063615 a1b2c3d4-e5f6-4789-a012-3456789abcde.local 56792 typ host generation 0 network-id 1 network-cost 10\r\n",
+            "a=candidate:4455667788 1 udp 2121998079 10.0.0.15 56793 typ host generation 0 network-id 4 network-cost 50\r\n",
+            "a=ice-ufrag:AbCdEfGhIjKl\r\n",
+            "a=ice-pwd:0123456789abcdefghijklmnopqrstuvwxyzABCD\r\n",
+            "a=ice-options:trickle\r\n",
+            "a=fingerprint:sha-256 12:34:56:78:9A:BC:DE:F0:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:13:57:9B:DF:24:68:AC:E0\r\n",
+            "a=setup:actpass\r\n",
+            "a=mid:0\r\n",
+            "a=sctp-port:5000\r\n",
+            "a=max-message-size:262144\r\n",
+            "a=candidate:5566778899 1 tcp 1518149375 412:ab34:cd56:ef78:1234:5678:9abc:def0 9 typ host tcptype active generation 0 network-id 3 network-cost 50\r\n",
+            "a=candidate:6677889900 1 tcp 1518083839 a1b2c3d4-e5f6-4789-a012-3456789abcde.local 9 typ host tcptype active generation 0 network-id 1 network-cost 10\r\n",
+        );
+        format!(
+            "ZSOZSO_RTC:{}",
+            serde_json::json!({
+                "type": "offer",
+                "senderId": "550e8400-e29b-41d4-a716-446655440000",
+                "sdp": sdp
+            })
+        )
+    }
+
+    #[test]
+    fn qr_payload_compression_roundtrip_and_version_reduction() {
+        let raw = realistic_sdp_offer();
+        assert!(raw.len() >= 1500 && raw.len() <= 2200, "unexpected sample len: {}", raw.len());
+
+        let compressed = encode_qr_payload(&raw);
+        assert!(compressed.starts_with(COMPRESSED_SIGNAL_PREFIX));
+        assert!(compressed.len() < raw.len());
+
+        let decoded = decode_handshake_payload(&compressed).expect("should inflate cleanly");
+        assert_eq!(decoded, raw);
+        assert_eq!(
+            classify_clipboard(&compressed, "other-peer"),
+            ClipboardKind::ForeignOffer
+        );
+
+        let raw_qr = QrCode::with_error_correction_level(raw.as_bytes(), EcLevel::L).unwrap();
+        let cmp_qr = QrCode::with_error_correction_level(compressed.as_bytes(), EcLevel::L).unwrap();
+        let raw_modules = raw_qr.width();
+        let cmp_modules = cmp_qr.width();
+        println!(
+            "QR comparison: raw={}B ({:?}, {}x{}) -> compressed={}B ({:?}, {}x{})",
+            raw.len(),
+            raw_qr.version(),
+            raw_modules,
+            raw_modules,
+            compressed.len(),
+            cmp_qr.version(),
+            cmp_modules,
+            cmp_modules
+        );
+        assert!(cmp_modules < raw_modules);
+    }
+
+    #[test]
+    fn qr_payload_falls_back_when_compression_does_not_shrink() {
+        let tiny = r#"ZSOZSO_RTC:{"type":"offer","senderId":"a","sdp":"v=0"}"#;
+        let encoded = encode_qr_payload(tiny);
+        assert_eq!(encoded, tiny);
+        assert_eq!(decode_handshake_payload(&encoded).unwrap(), tiny);
+    }
+
+    #[test]
+    fn decode_handshake_payload_accepts_legacy_uncompressed_and_rejects_bad_compressed() {
+        let legacy = r#"ZSOZSO_RTC:{"type":"answer","senderId":"peer","sdp":"v=0"}"#;
+        assert_eq!(decode_handshake_payload(legacy).unwrap(), legacy);
+        assert_eq!(
+            classify_clipboard(legacy, "me"),
+            ClipboardKind::ForeignAnswer
+        );
+
+        // Invalid base64
+        assert!(decode_handshake_payload("ZSOZSO_RTCZ:!!!not-base64!!!").is_err());
+
+        // Valid base64, invalid deflate stream
+        let bad_deflate = format!("{}{}", COMPRESSED_SIGNAL_PREFIX, URL_SAFE_NO_PAD.encode(b"not deflate"));
+        assert!(decode_handshake_payload(&bad_deflate).is_err());
+
+        // Valid deflate, missing ZSOZSO_RTC: prefix
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(b"HELLO:world").unwrap();
+        let wrong_prefix = format!("{}{}", COMPRESSED_SIGNAL_PREFIX, URL_SAFE_NO_PAD.encode(enc.finish().unwrap()));
+        assert!(decode_handshake_payload(&wrong_prefix).is_err());
+
+        // Valid deflate exceeding 64 KB cap
+        let mut big_enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        big_enc.write_all(SIGNAL_PREFIX.as_bytes()).unwrap();
+        big_enc.write_all(&vec![b'A'; MAX_DECOMPRESSED_SIGNAL_BYTES + 10]).unwrap();
+        let too_big = format!("{}{}", COMPRESSED_SIGNAL_PREFIX, URL_SAFE_NO_PAD.encode(big_enc.finish().unwrap()));
+        assert!(decode_handshake_payload(&too_big).is_err());
     }
 
     #[test]
