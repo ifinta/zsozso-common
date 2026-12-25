@@ -460,6 +460,26 @@ pub trait P2pI18n: I18nLanguage {
         }
     }
 
+    fn p2p_chk_ip6_mycelium(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "ip6 mycelium használata",
+            Language::French => "Utiliser ip6 mycelium",
+            Language::German => "ip6 mycelium nutzen",
+            Language::Spanish => "Usar ip6 mycelium",
+            _ => "ip6 mycelium",
+        }
+    }
+
+    fn p2p_chk_ip6_mycelium_title(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "ThreeFold Mycelium IPv6 (400::/7) host jelöltek előnyben részesítése közvetlen kapcsolatnál",
+            Language::French => "Privilégier les candidats hôtes IPv6 ThreeFold Mycelium (400::/7) pour la connexion directe",
+            Language::German => "ThreeFold Mycelium IPv6 (400::/7) Host-Kandidaten für direkte Verbindungen bevorzugen",
+            Language::Spanish => "Preferir candidatos host IPv6 ThreeFold Mycelium (400::/7) para conexión directa",
+            _ => "Prefer ThreeFold Mycelium IPv6 (400::/7) host candidates for direct peer connections",
+        }
+    }
+
     fn btn_p2p_qr_handshake(&self) -> &'static str {
         match self.language() {
             Language::Hungarian => "QR kézfogás",
@@ -724,6 +744,8 @@ mod tests {
             P2pI18n::p2p_mode_log_sync,
             P2pI18n::p2p_mode_gundb_sync,
             P2pI18n::p2p_chk_use_qr,
+            P2pI18n::p2p_chk_ip6_mycelium,
+            P2pI18n::p2p_chk_ip6_mycelium_title,
             P2pI18n::btn_p2p_qr_handshake,
             P2pI18n::p2p_qr_modal_title,
             P2pI18n::p2p_qr_offer_ready,

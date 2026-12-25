@@ -22,7 +22,17 @@ use crate::ui_i18n::{I18nLanguage, P2pI18n};
 const SIGNAL_PREFIX: &str = "ZSOZSO_RTC:";
 const LOG_CHUNK_SIZE: usize = 100;
 const GUNDB_CHUNK_SIZE: usize = 20;
-const KNOWN_LOG_BRIDGES: [&str; 2] = ["__admin_log", "__gun_connect_log"];
+const KNOWN_LOG_BRIDGES: [&str; 3] = ["__admin_log", "__gun_connect_log", "__proof_of_zsozso_log"];
+const POLL_ACTIVE_MS: u32 = 20;
+const POLL_IDLE_MS: u32 = 250;
+
+fn default_ack_ok() -> bool {
+    true
+}
+
+fn should_clear_sent_logs(app_name: &str, ok: bool) -> bool {
+    app_name != "admin" && ok
+}
 
 struct LocalP2pI18n(Language);
 
@@ -255,6 +265,7 @@ struct LogDoneMsg<'a> {
 struct LogAckMsg {
     kind: &'static str,
     imported: usize,
+    ok: bool,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +292,7 @@ struct GunDbDoneMsg {
 struct GunDbAckMsg {
     kind: &'static str,
     imported: usize,
+    ok: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -299,6 +311,8 @@ enum SyncMessage {
     #[serde(rename = "log_ack")]
     LogAck {
         imported: usize,
+        #[serde(default = "default_ack_ok")]
+        ok: bool,
     },
     #[serde(rename = "gundb_batch")]
     GunDbBatch {
@@ -311,6 +325,8 @@ enum SyncMessage {
     #[serde(rename = "gundb_ack")]
     GunDbAck {
         imported: usize,
+        #[serde(default = "default_ack_ok")]
+        ok: bool,
     },
 }
 
@@ -457,11 +473,41 @@ fn close_channel() {
     }
 }
 
-async fn call_async_string(name: &str, arg: Option<&str>) -> Result<String, String> {
+fn mark_tx_start() {
+    if let Ok((bridge, func)) = bridge_method("markTxStart") {
+        let _ = func.call0(&bridge);
+    }
+}
+
+fn mark_tx_done(label: &str) {
+    if let Ok((bridge, func)) = bridge_method("markTxDone") {
+        let _ = func.call1(&bridge, &JsValue::from_str(label));
+    }
+}
+
+async fn wait_for_drain_and_close(timeout_ms: u32) {
+    if let Ok((bridge, func)) = bridge_method("waitForDrain") {
+        if let Ok(promise_val) = func.call1(&bridge, &JsValue::from_f64(timeout_ms as f64)) {
+            if let Ok(promise) = promise_val.dyn_into::<Promise>() {
+                let _ = JsFuture::from(promise).await;
+            }
+        }
+    } else {
+        gloo_timers::future::TimeoutFuture::new(timeout_ms).await;
+    }
+    close_channel();
+}
+
+async fn call_async_string_with_opt(
+    name: &str,
+    arg: Option<&str>,
+    prefer_mycelium_v6: bool,
+) -> Result<String, String> {
     let (bridge, func) = bridge_method(name)?;
+    let opt = JsValue::from_bool(prefer_mycelium_v6);
     let promise_val = match arg {
-        Some(a) => func.call1(&bridge, &JsValue::from_str(a)),
-        None => func.call0(&bridge),
+        Some(a) => func.call2(&bridge, &JsValue::from_str(a), &opt),
+        None => func.call1(&bridge, &opt),
     }
     .map_err(|e| format!("{}() failed: {}", name, format_js_error(e)))?;
     let promise: Promise = promise_val
@@ -471,6 +517,38 @@ async fn call_async_string(name: &str, arg: Option<&str>) -> Result<String, Stri
     result
         .as_string()
         .ok_or_else(|| format!("{}() returned non-string", name))
+}
+
+/// Synchronously initiate `createOfferAndCopy` / `acceptOfferAndCopy` inside the
+/// click gesture so iOS Safari preserves user activation for `ClipboardItem` writes.
+fn start_and_copy_call(
+    name: &str,
+    arg: Option<&str>,
+    prefer_mycelium_v6: bool,
+) -> Result<Promise, String> {
+    let (bridge, func) = bridge_method(name)?;
+    let opt = JsValue::from_bool(prefer_mycelium_v6);
+    let promise_val = match arg {
+        Some(a) => func.call2(&bridge, &JsValue::from_str(a), &opt),
+        None => func.call1(&bridge, &opt),
+    }
+    .map_err(|e| format!("{}() failed: {}", name, format_js_error(e)))?;
+    promise_val
+        .dyn_into()
+        .map_err(|_| format!("{}() did not return a Promise", name))
+}
+
+async fn await_and_copy_result(promise: Promise) -> Result<(String, bool), String> {
+    let val = JsFuture::from(promise).await.map_err(format_js_error)?;
+    let text = Reflect::get(&val, &JsValue::from_str("text"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| "Missing text in clipboard copy result".to_string())?;
+    let copied = Reflect::get(&val, &JsValue::from_str("copied"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok((text, copied))
 }
 
 async fn call_accept_answer(answer: &str) -> Result<(), String> {
@@ -595,15 +673,6 @@ fn render_qr_svg(data: &str) -> Result<String, String> {
         .build())
 }
 
-async fn write_clipboard(text: &str) -> Result<(), String> {
-    let window = web_sys::window().ok_or("No window object")?;
-    let promise = window.navigator().clipboard().write_text(text);
-    JsFuture::from(promise)
-        .await
-        .map(|_| ())
-        .map_err(format_js_error)
-}
-
 async fn read_clipboard() -> Result<String, String> {
     let window = web_sys::window().ok_or("No window object")?;
     let promise = window.navigator().clipboard().read_text();
@@ -634,9 +703,10 @@ pub fn P2pConnectButton(
     let mut status_msg: Signal<Option<StatusMessage>> = use_signal(|| None);
     let mut busy = use_signal(|| false);
 
-    // Controls: Sync Mode ListBox + QR Handshake CheckBox
+    // Controls: Sync Mode ListBox + QR Handshake + Mycelium IPv6 CheckBoxes
     let mut sync_mode = use_signal(SyncMode::default);
     let mut use_qr = use_signal(|| false);
+    let mut prefer_mycelium_v6 = use_signal(|| false);
 
     // Clipboard modal state
     let mut modal_open = use_signal(|| false);
@@ -663,15 +733,16 @@ pub fn P2pConnectButton(
     let mut gundb_tx_acked = use_signal(|| false);
     let mut gundb_rx_done = use_signal(|| false);
 
-    // Poll getStatus() and incoming messages every 250ms; drive Log Sync or two-way GunDB Sync.
+    // Adaptive poll (20ms while active/waiting/modal open, 250ms while idle); drive Log Sync or two-way GunDB Sync.
     let bridge_for_future = log_bridge.clone();
     use_future(move || {
         let bridge_name = bridge_for_future.clone();
         async move {
             let mut last = read_status();
             let mut sync_started = false;
-            let mut rx_imported: usize = 0;
+            let mut rx_log_buf: Vec<LogEntry> = Vec::new();
             let mut rx_app = String::new();
+            let mut rx_gundb_buf: Vec<(String, Value)> = Vec::new();
 
             status.set(last);
             if let Some(cb) = on_status {
@@ -679,7 +750,15 @@ pub fn P2pConnectButton(
             }
 
             loop {
-                gloo_timers::future::TimeoutFuture::new(250).await;
+                let poll_ms = if last.state != P2pConnectionState::Disconnected
+                    || *modal_open.read()
+                    || *qr_modal_open.read()
+                {
+                    POLL_ACTIVE_MS
+                } else {
+                    POLL_IDLE_MS
+                };
+                gloo_timers::future::TimeoutFuture::new(poll_ms).await;
                 let next = read_status();
                 let msgs = poll_webrtc_messages();
 
@@ -688,8 +767,9 @@ pub fn P2pConnectButton(
                     status.set(next);
                     if next.state == P2pConnectionState::Disconnected {
                         sync_started = false;
-                        rx_imported = 0;
+                        rx_log_buf.clear();
                         rx_app.clear();
+                        rx_gundb_buf.clear();
                         gundb_tx_total.set(0);
                         gundb_rx_imported.set(0);
                         gundb_tx_acked.set(false);
@@ -716,8 +796,10 @@ pub fn P2pConnectButton(
                         gundb_rx_imported.set(0);
                         gundb_tx_acked.set(false);
                         gundb_rx_done.set(false);
+                        rx_gundb_buf.clear();
                         status_msg.set(Some(StatusMessage::GunDbExporting));
                         spawn(async move {
+                            mark_tx_start();
                             let exported = match export_gun_graph().await {
                                 Ok(e) => e,
                                 Err(e) => {
@@ -769,6 +851,7 @@ pub fn P2pConnectButton(
                                 .and_then(|s| send_webrtc_message(&s))
                             {
                                 Ok(()) => {
+                                    mark_tx_done("gundb");
                                     if !*gundb_tx_acked.read() {
                                         status_msg.set(Some(StatusMessage::GunDbSentWaitingAck { total }));
                                     }
@@ -788,6 +871,7 @@ pub fn P2pConnectButton(
                         let tx_bridge = bridge_name.clone();
                         status_msg.set(Some(StatusMessage::Exporting));
                         spawn(async move {
+                            mark_tx_start();
                             let exported = match export_all_logs(tx_bridge.as_deref()).await {
                                 Ok(e) => e,
                                 Err(e) => {
@@ -844,6 +928,7 @@ pub fn P2pConnectButton(
                                 .and_then(|s| send_webrtc_message(&s))
                             {
                                 Ok(()) => {
+                                    mark_tx_done("log");
                                     status_msg.set(Some(StatusMessage::SentWaitingAck {
                                         total,
                                         app: exported.app_name,
@@ -859,13 +944,13 @@ pub fn P2pConnectButton(
                             }
                         });
                     } else if next.role == P2pRole::Initiator {
-                        rx_imported = 0;
+                        rx_log_buf.clear();
                         rx_app.clear();
                         status_msg.set(Some(StatusMessage::WaitingPeerLogs));
                     }
                 }
 
-                // Process incoming sync messages sequentially to preserve batch -> done ordering
+                // Process incoming sync messages; buffer batches in RAM and run a single import pass on *_done.
                 if !msgs.is_empty() {
                     for raw in msgs {
                         let parsed = match serde_json::from_str::<SyncMessage>(&raw) {
@@ -881,62 +966,60 @@ pub fn P2pConnectButton(
                                 if !app.is_empty() {
                                     rx_app = app;
                                 }
-                                match import_logs(bridge_name.as_deref(), &entries).await {
-                                    Ok(added) => {
-                                        rx_imported += added;
-                                        status_msg.set(Some(StatusMessage::Importing {
-                                            app: rx_app.clone(),
-                                            count: rx_imported,
-                                        }));
-                                    }
-                                    Err(e) => {
-                                        status_msg.set(Some(StatusMessage::ImportError(e)));
-                                    }
-                                }
+                                rx_log_buf.extend(entries);
+                                status_msg.set(Some(StatusMessage::Importing {
+                                    app: rx_app.clone(),
+                                    count: rx_log_buf.len(),
+                                }));
                             }
                             SyncMessage::LogDone { app, total } => {
                                 let source_app = if !app.is_empty() { app } else { rx_app.clone() };
+                                let (imported, ok) = match import_logs(bridge_name.as_deref(), &rx_log_buf).await {
+                                    Ok(added) => (added, true),
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::ImportError(e)));
+                                        (0, false)
+                                    }
+                                };
+                                rx_log_buf.clear();
                                 let ack = LogAckMsg {
                                     kind: "log_ack",
-                                    imported: rx_imported,
+                                    imported,
+                                    ok,
                                 };
                                 if let Ok(payload) = serde_json::to_string(&ack) {
                                     let _ = send_webrtc_message(&payload);
                                 }
                                 last_rx.set(Some(RxStats {
-                                    imported: rx_imported,
+                                    imported,
                                     app_name: source_app.clone(),
                                     is_gundb: false,
                                 }));
-                                status_msg.set(Some(StatusMessage::SyncDone {
-                                    imported: rx_imported,
-                                    total,
-                                    app: source_app,
-                                }));
-                                rx_imported = 0;
+                                if ok {
+                                    status_msg.set(Some(StatusMessage::SyncDone {
+                                        imported,
+                                        total,
+                                        app: source_app,
+                                    }));
+                                }
                                 rx_app.clear();
                                 if let Some(cb) = on_status {
                                     cb.call(read_status());
                                 }
                                 spawn(async move {
-                                    gloo_timers::future::TimeoutFuture::new(300).await;
-                                    close_channel();
+                                    wait_for_drain_and_close(300).await;
                                 });
                             }
-                            SyncMessage::LogAck { imported } => {
+                            SyncMessage::LogAck { imported, ok } => {
                                 let tx_info = pending_tx.read().clone();
-                                let cleared = if tx_info.app_name != "admin" {
-                                    if !tx_info.sent_ids.is_empty() {
-                                        let _ = delete_logs_by_ids(
-                                            bridge_name.as_deref(),
-                                            &tx_info.sent_ids,
-                                        )
-                                        .await;
-                                    }
-                                    true
-                                } else {
-                                    false
-                                };
+                                let cleared = should_clear_sent_logs(&tx_info.app_name, ok);
+                                if cleared && !tx_info.sent_ids.is_empty() {
+                                    let _ = delete_logs_by_ids(
+                                        bridge_name.as_deref(),
+                                        &tx_info.sent_ids,
+                                    )
+                                    .await;
+                                }
                                 last_tx.set(Some(TxStats {
                                     total: tx_info.total,
                                     app_name: tx_info.app_name,
@@ -951,24 +1034,25 @@ pub fn P2pConnectButton(
                                 close_channel();
                             }
                             SyncMessage::GunDbBatch { nodes } => {
-                                match import_gun_graph(&nodes).await {
-                                    Ok(merged) => {
-                                        let total_rx = *gundb_rx_imported.read() + merged;
-                                        gundb_rx_imported.set(total_rx);
-                                        status_msg.set(Some(StatusMessage::GunDbImporting {
-                                            count: total_rx,
-                                        }));
-                                    }
-                                    Err(e) => {
-                                        status_msg.set(Some(StatusMessage::ImportError(e)));
-                                    }
-                                }
+                                rx_gundb_buf.extend(nodes);
+                                status_msg.set(Some(StatusMessage::GunDbImporting {
+                                    count: rx_gundb_buf.len(),
+                                }));
                             }
                             SyncMessage::GunDbDone { total } => {
-                                let imported = *gundb_rx_imported.read();
+                                let (imported, ok) = match import_gun_graph(&rx_gundb_buf).await {
+                                    Ok(merged) => (merged, true),
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::ImportError(e)));
+                                        (0, false)
+                                    }
+                                };
+                                rx_gundb_buf.clear();
+                                gundb_rx_imported.set(imported);
                                 let ack = GunDbAckMsg {
                                     kind: "gundb_ack",
                                     imported,
+                                    ok,
                                 };
                                 if let Ok(payload) = serde_json::to_string(&ack) {
                                     let _ = send_webrtc_message(&payload);
@@ -979,18 +1063,19 @@ pub fn P2pConnectButton(
                                     is_gundb: true,
                                 }));
                                 gundb_rx_done.set(true);
-                                status_msg.set(Some(StatusMessage::GunDbSyncDone {
-                                    imported,
-                                    total,
-                                }));
+                                if ok {
+                                    status_msg.set(Some(StatusMessage::GunDbSyncDone {
+                                        imported,
+                                        total,
+                                    }));
+                                }
                                 if *gundb_tx_acked.read() {
                                     spawn(async move {
-                                        gloo_timers::future::TimeoutFuture::new(300).await;
-                                        close_channel();
+                                        wait_for_drain_and_close(300).await;
                                     });
                                 }
                             }
-                            SyncMessage::GunDbAck { imported } => {
+                            SyncMessage::GunDbAck { imported, ok: _ } => {
                                 let tx_total = *gundb_tx_total.read();
                                 last_tx.set(Some(TxStats {
                                     total: tx_total,
@@ -1005,8 +1090,7 @@ pub fn P2pConnectButton(
                                 }));
                                 if *gundb_rx_done.read() {
                                     spawn(async move {
-                                        gloo_timers::future::TimeoutFuture::new(300).await;
-                                        close_channel();
+                                        wait_for_drain_and_close(300).await;
                                     });
                                 }
                             }
@@ -1025,6 +1109,7 @@ pub fn P2pConnectButton(
     let is_busy = *busy.read();
     let active_mode = *sync_mode.read();
     let use_qr_val = *use_qr.read();
+    let prefer_mycelium_val = *prefer_mycelium_v6.read();
     let mode_value = match active_mode {
         SyncMode::Log => "log",
         SyncMode::GunDb => "gundb",
@@ -1105,6 +1190,19 @@ pub fn P2pConnectButton(
                         }
                     }
                     "{i18n.p2p_chk_use_qr()}"
+                }
+                label {
+                    style: "display: flex; align-items: center; gap: 5px; font-size: 0.82em; color: #495057; cursor: pointer; white-space: nowrap;",
+                    title: "{i18n.p2p_chk_ip6_mycelium_title()}",
+                    input {
+                        r#type: "checkbox",
+                        checked: prefer_mycelium_val,
+                        disabled: is_busy,
+                        onchange: move |evt| {
+                            prefer_mycelium_v6.set(evt.checked());
+                        }
+                    }
+                    "{i18n.p2p_chk_ip6_mycelium()}"
                 }
             }
 
@@ -1193,19 +1291,31 @@ pub fn P2pConnectButton(
                                 disabled: is_busy,
                                 onclick: move |_| {
                                     let offer = modal_clip_text.read().clone();
+                                    let use_mycelium = *prefer_mycelium_v6.read();
+                                    // Synchronously invoke ClipboardItem Promise write inside click gesture (iOS Safari fix).
+                                    let copy_call = start_and_copy_call(
+                                        "acceptOfferAndCopy",
+                                        Some(&offer),
+                                        use_mycelium,
+                                    );
                                     spawn(async move {
                                         busy.set(true);
                                         modal_error.set(None);
                                         modal_copy_fallback.set(String::new());
-                                        match call_async_string("acceptOffer", Some(&offer)).await {
-                                            Ok(answer) => match write_clipboard(&answer).await {
-                                                Ok(()) => {
+                                        match copy_call {
+                                            Ok(promise) => match await_and_copy_result(promise).await {
+                                                Ok((answer, true)) => {
                                                     modal_open.set(false);
                                                     status_msg.set(Some(StatusMessage::AnswerCopied(answer.len())));
                                                 }
-                                                Err(e) => {
+                                                Ok((answer, false)) => {
                                                     modal_copy_fallback.set(answer);
-                                                    modal_error.set(Some(ModalError::ClipboardBlocked(e)));
+                                                    modal_error.set(Some(ModalError::ClipboardBlocked(
+                                                        "clipboard write blocked".to_string(),
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    modal_error.set(Some(ModalError::AnswerError(e)));
                                                 }
                                             },
                                             Err(e) => {
@@ -1273,19 +1383,28 @@ pub fn P2pConnectButton(
                                 style: "width: 100%; padding: 11px 16px; background: #0d6efd; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
                                 disabled: is_busy,
                                 onclick: move |_| {
+                                    let use_mycelium = *prefer_mycelium_v6.read();
+                                    // Synchronously invoke ClipboardItem Promise write inside click gesture (iOS Safari fix).
+                                    let copy_call =
+                                        start_and_copy_call("createOfferAndCopy", None, use_mycelium);
                                     spawn(async move {
                                         busy.set(true);
                                         modal_error.set(None);
                                         modal_copy_fallback.set(String::new());
-                                        match call_async_string("createOffer", None).await {
-                                            Ok(offer) => match write_clipboard(&offer).await {
-                                                Ok(()) => {
+                                        match copy_call {
+                                            Ok(promise) => match await_and_copy_result(promise).await {
+                                                Ok((offer, true)) => {
                                                     modal_open.set(false);
                                                     status_msg.set(Some(StatusMessage::OfferCopied(offer.len())));
                                                 }
-                                                Err(e) => {
+                                                Ok((offer, false)) => {
                                                     modal_copy_fallback.set(offer);
-                                                    modal_error.set(Some(ModalError::ClipboardBlocked(e)));
+                                                    modal_error.set(Some(ModalError::ClipboardBlocked(
+                                                        "clipboard write blocked".to_string(),
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    modal_error.set(Some(ModalError::OfferError(e)));
                                                 }
                                             },
                                             Err(e) => {
@@ -1393,12 +1512,13 @@ pub fn P2pConnectButton(
                                 style: "width: 100%; padding: 11px 16px; background: #0d6efd; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
                                 disabled: is_busy,
                                 onclick: move |_| {
+                                    let use_mycelium = *prefer_mycelium_v6.read();
                                     spawn(async move {
                                         busy.set(true);
                                         qr_error.set(None);
                                         qr_svg.set(String::new());
                                         qr_raw.set(String::new());
-                                        match call_async_string("createOffer", None).await {
+                                        match call_async_string_with_opt("createOffer", None, use_mycelium).await {
                                             Ok(offer) => {
                                                 match render_qr_svg(&offer) {
                                                     Ok(svg_markup) => qr_svg.set(svg_markup),
@@ -1428,6 +1548,7 @@ pub fn P2pConnectButton(
                                 style: "width: 100%; padding: 11px 16px; background: #6f42c1; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
                                 disabled: is_busy,
                                 onclick: move |_| {
+                                    let use_mycelium = *prefer_mycelium_v6.read();
                                     spawn(async move {
                                         busy.set(true);
                                         qr_error.set(None);
@@ -1439,7 +1560,7 @@ pub fn P2pConnectButton(
                                                 if classify_clipboard(&scanned, &own_id) != ClipboardKind::ForeignOffer {
                                                     qr_error.set(Some(ModalError::ScanError("expected peer Offer QR".to_string())));
                                                 } else {
-                                                    match call_async_string("acceptOffer", Some(&scanned)).await {
+                                                    match call_async_string_with_opt("acceptOffer", Some(&scanned), use_mycelium).await {
                                                         Ok(answer) => {
                                                             match render_qr_svg(&answer) {
                                                                 Ok(svg_markup) => qr_svg.set(svg_markup),
@@ -1636,10 +1757,39 @@ mod tests {
             SyncMessage::GunDbDone { total: 5 }
         ));
 
-        let ack_json = serde_json::to_string(&SyncMessage::GunDbAck { imported: 3 }).unwrap();
+        let ack_json = serde_json::to_string(&SyncMessage::GunDbAck { imported: 3, ok: true }).unwrap();
         assert!(matches!(
             serde_json::from_str::<SyncMessage>(&ack_json).unwrap(),
-            SyncMessage::GunDbAck { imported: 3 }
+            SyncMessage::GunDbAck { imported: 3, ok: true }
         ));
+
+        // Backward compat: omitted `ok` defaults to true.
+        let legacy_gundb_ack = r#"{"kind":"gundb_ack","imported":2}"#;
+        assert!(matches!(
+            serde_json::from_str::<SyncMessage>(legacy_gundb_ack).unwrap(),
+            SyncMessage::GunDbAck { imported: 2, ok: true }
+        ));
+        let legacy_log_ack = r#"{"kind":"log_ack","imported":4}"#;
+        assert!(matches!(
+            serde_json::from_str::<SyncMessage>(legacy_log_ack).unwrap(),
+            SyncMessage::LogAck { imported: 4, ok: true }
+        ));
+        let failed_log_ack = r#"{"kind":"log_ack","imported":0,"ok":false}"#;
+        assert!(matches!(
+            serde_json::from_str::<SyncMessage>(failed_log_ack).unwrap(),
+            SyncMessage::LogAck { imported: 0, ok: false }
+        ));
+    }
+
+    #[test]
+    fn should_clear_sent_logs_enforces_ack_safety_gate() {
+        // admin never clears
+        assert!(!should_clear_sent_logs("admin", true));
+        // non-admin clears whenever receiver confirms ok=true (including 0 new / all deduped)
+        assert!(should_clear_sent_logs("gun-connect", true));
+        assert!(should_clear_sent_logs("proof-of-zsozso", true));
+        // non-admin keeps logs if receiver reports ok=false
+        assert!(!should_clear_sent_logs("gun-connect", false));
+        assert!(!should_clear_sent_logs("proof-of-zsozso", false));
     }
 }
