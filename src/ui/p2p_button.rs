@@ -26,8 +26,8 @@ use crate::ui_i18n::{I18nLanguage, P2pI18n};
 const SIGNAL_PREFIX: &str = "ZSOZSO_RTC:";
 const COMPRESSED_SIGNAL_PREFIX: &str = "ZSOZSO_RTCZ:";
 const MAX_DECOMPRESSED_SIGNAL_BYTES: usize = 64 * 1024;
-const LOG_CHUNK_SIZE: usize = 100;
-const GUNDB_CHUNK_SIZE: usize = 20;
+const DEFAULT_MAX_CHUNK_BYTES: usize = 16 * 1024;
+const MIN_MAX_CHUNK_BYTES: usize = 1024;
 const KNOWN_LOG_BRIDGES: [&str; 3] = ["__admin_log", "__gun_connect_log", "__proof_of_zsozso_log"];
 const POLL_ACTIVE_MS: u32 = 20;
 const POLL_IDLE_MS: u32 = 250;
@@ -476,11 +476,206 @@ fn format_js_error(err: JsValue) -> String {
     format!("{:?}", err)
 }
 
-fn send_webrtc_message(text: &str) -> Result<(), String> {
+fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn truncate_log_entry_to_fit(app: &str, entry: &LogEntry, max_bytes: usize) -> (LogEntry, String) {
+    let single = LogBatchMsg {
+        kind: "log_batch",
+        app,
+        entries: std::slice::from_ref(entry),
+    };
+    if let Ok(json) = serde_json::to_string(&single) {
+        if json.len() <= max_bytes {
+            return (entry.clone(), json);
+        }
+    }
+
+    let orig_len = entry.line.len();
+    let mut low = 0usize;
+    let mut high = orig_len;
+    let mut best: Option<(LogEntry, String)> = None;
+
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let prefix = truncate_utf8_to_bytes(&entry.line, mid);
+        let dropped = orig_len.saturating_sub(prefix.len());
+        let candidate_line = format!("{}... [truncated {}B]", prefix, dropped);
+        let mut candidate = entry.clone();
+        candidate.line = candidate_line;
+        let batch = LogBatchMsg {
+            kind: "log_batch",
+            app,
+            entries: std::slice::from_ref(&candidate),
+        };
+        if let Ok(json) = serde_json::to_string(&batch) {
+            if json.len() <= max_bytes {
+                best = Some((candidate, json));
+                low = mid + 1;
+                continue;
+            }
+        }
+        if mid == 0 {
+            break;
+        }
+        high = mid - 1;
+    }
+
+    if let Some(found) = best {
+        return found;
+    }
+
+    let mut fallback = entry.clone();
+    fallback.line = format!("... [truncated {}B]", orig_len);
+    let batch = LogBatchMsg {
+        kind: "log_batch",
+        app,
+        entries: std::slice::from_ref(&fallback),
+    };
+    let json = serde_json::to_string(&batch).unwrap_or_default();
+    (fallback, json)
+}
+
+fn chunk_log_batches(
+    app: &str,
+    entries: &[LogEntry],
+    max_bytes: usize,
+) -> Result<(Vec<String>, usize), String> {
+    if entries.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut batches: Vec<String> = Vec::new();
+    let mut current: Vec<LogEntry> = Vec::new();
+    let mut current_json = String::new();
+    let mut truncated_count = 0usize;
+
+    for entry in entries {
+        current.push(entry.clone());
+        let trial = LogBatchMsg {
+            kind: "log_batch",
+            app,
+            entries: &current,
+        };
+        let trial_json = serde_json::to_string(&trial).map_err(|e| e.to_string())?;
+        if trial_json.len() <= max_bytes {
+            current_json = trial_json;
+            continue;
+        }
+
+        current.pop();
+        if !current.is_empty() {
+            batches.push(std::mem::take(&mut current_json));
+            current.clear();
+        }
+
+        let (fitted_entry, fitted_json) = truncate_log_entry_to_fit(app, entry, max_bytes);
+        if fitted_entry.line != entry.line {
+            truncated_count += 1;
+        }
+        current.push(fitted_entry);
+        current_json = fitted_json;
+    }
+
+    if !current.is_empty() {
+        batches.push(current_json);
+    }
+    Ok((batches, truncated_count))
+}
+
+fn chunk_gundb_batches(
+    entries: &[(String, Value)],
+    max_bytes: usize,
+) -> Result<(Vec<String>, usize), String> {
+    if entries.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut batches: Vec<String> = Vec::new();
+    let mut current_start = 0usize;
+    let mut current_json = String::new();
+    let mut oversized_single = 0usize;
+
+    for i in 0..entries.len() {
+        let trial = GunDbBatchMsg {
+            kind: "gundb_batch",
+            nodes: &entries[current_start..=i],
+        };
+        let trial_json = serde_json::to_string(&trial).map_err(|e| e.to_string())?;
+        if trial_json.len() <= max_bytes {
+            current_json = trial_json;
+            continue;
+        }
+
+        if i > current_start {
+            batches.push(std::mem::take(&mut current_json));
+            current_start = i;
+            let single = GunDbBatchMsg {
+                kind: "gundb_batch",
+                nodes: &entries[i..=i],
+            };
+            let single_json = serde_json::to_string(&single).map_err(|e| e.to_string())?;
+            if single_json.len() > max_bytes {
+                oversized_single += 1;
+                batches.push(single_json);
+                current_start = i + 1;
+            } else {
+                current_json = single_json;
+            }
+        } else {
+            oversized_single += 1;
+            batches.push(trial_json);
+            current_start = i + 1;
+        }
+    }
+
+    if current_start < entries.len() && !current_json.is_empty() {
+        batches.push(current_json);
+    }
+    Ok((batches, oversized_single))
+}
+
+fn console_call(method: &str, msg: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(console) = Reflect::get(&window, &JsValue::from_str("console")) else {
+        return;
+    };
+    if let Ok(func) = Reflect::get(&console, &JsValue::from_str(method))
+        .and_then(|v| v.dyn_into::<Function>())
+    {
+        let _ = func.call1(&console, &JsValue::from_str(msg));
+    }
+}
+
+fn get_max_chunk_bytes() -> usize {
+    let Ok((bridge, func)) = bridge_method("getMaxChunkBytes") else {
+        return DEFAULT_MAX_CHUNK_BYTES;
+    };
+    let Ok(val) = func.call0(&bridge) else {
+        return DEFAULT_MAX_CHUNK_BYTES;
+    };
+    val.as_f64()
+        .map(|n| (n as usize).clamp(MIN_MAX_CHUNK_BYTES, DEFAULT_MAX_CHUNK_BYTES))
+        .unwrap_or(DEFAULT_MAX_CHUNK_BYTES)
+}
+
+async fn send_webrtc_message(text: &str) -> Result<(), String> {
     let (bridge, func) = bridge_method("sendMessage")?;
-    func.call1(&bridge, &JsValue::from_str(text))
-        .map(|_| ())
-        .map_err(format_js_error)
+    let val = func
+        .call1(&bridge, &JsValue::from_str(text))
+        .map_err(format_js_error)?;
+    if let Ok(promise) = val.dyn_into::<Promise>() {
+        JsFuture::from(promise).await.map_err(format_js_error)?;
+    }
+    Ok(())
 }
 
 fn poll_webrtc_messages() -> Vec<String> {
@@ -1033,25 +1228,41 @@ pub fn P2pConnectButton(
                             };
                             gundb_tx_total.set(total);
 
-                            let chunks: Vec<&[(String, Value)]> =
-                                entries.chunks(GUNDB_CHUNK_SIZE).collect();
-                            for (idx, chunk) in chunks.iter().enumerate() {
-                                if read_conn_id() != tx_conn_id {
-                                    return;
-                                }
-                                let batch = GunDbBatchMsg {
-                                    kind: "gundb_batch",
-                                    nodes: chunk,
-                                };
-                                let payload = match serde_json::to_string(&batch) {
-                                    Ok(s) => s,
+                            let max_chunk_bytes = get_max_chunk_bytes();
+                            let (chunks, oversized_nodes) =
+                                match chunk_gundb_batches(&entries, max_chunk_bytes) {
+                                    Ok(c) => c,
                                     Err(e) => {
-                                        status_msg.set(Some(StatusMessage::SerializeError(e.to_string())));
+                                        status_msg.set(Some(StatusMessage::SerializeError(e)));
                                         close_channel(tx_conn_id, "gundb serialize error");
                                         return;
                                     }
                                 };
-                                if let Err(e) = send_webrtc_message(&payload) {
+                            let total_bytes: usize = chunks.iter().map(|s| s.len()).sum();
+                            console_call(
+                                "log",
+                                &format!(
+                                    "[webrtc] gundb burst: chunks={} maxChunkBytes={} totalBytes={} oversizedNodes={}",
+                                    chunks.len(),
+                                    max_chunk_bytes,
+                                    total_bytes,
+                                    oversized_nodes
+                                ),
+                            );
+                            if oversized_nodes > 0 {
+                                console_call(
+                                    "error",
+                                    &format!(
+                                        "[webrtc] WARN: {} GunDB node(s) exceed maxChunkBytes={}",
+                                        oversized_nodes, max_chunk_bytes
+                                    ),
+                                );
+                            }
+                            for (idx, payload) in chunks.iter().enumerate() {
+                                if read_conn_id() != tx_conn_id {
+                                    return;
+                                }
+                                if let Err(e) = send_webrtc_message(payload).await {
                                     status_msg.set(Some(StatusMessage::SendBatchError(decorate_send_error(e))));
                                     close_channel(tx_conn_id, "gundb send batch error");
                                     return;
@@ -1068,9 +1279,11 @@ pub fn P2pConnectButton(
                                 kind: "gundb_done",
                                 total,
                             };
-                            match serde_json::to_string(&done)
-                                .map_err(|e| e.to_string())
-                                .and_then(|s| send_webrtc_message(&s))
+                            let done_res = match serde_json::to_string(&done) {
+                                Ok(s) => send_webrtc_message(&s).await,
+                                Err(e) => Err(e.to_string()),
+                            };
+                            match done_res
                             {
                                 Ok(()) => {
                                     mark_tx_done("gundb");
@@ -1121,26 +1334,35 @@ pub fn P2pConnectButton(
                                 sent_ids,
                             });
 
-                            let chunks: Vec<&[LogEntry]> =
-                                exported.entries.chunks(LOG_CHUNK_SIZE).collect();
-                            for (idx, chunk) in chunks.iter().enumerate() {
+                            let max_chunk_bytes = get_max_chunk_bytes();
+                            let (chunks, truncated_lines) = match chunk_log_batches(
+                                &exported.app_name,
+                                &exported.entries,
+                                max_chunk_bytes,
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    status_msg.set(Some(StatusMessage::SerializeError(e)));
+                                    close_channel(tx_conn_id, "log serialize error");
+                                    return;
+                                }
+                            };
+                            let total_bytes: usize = chunks.iter().map(|s| s.len()).sum();
+                            console_call(
+                                "log",
+                                &format!(
+                                    "[webrtc] log burst: chunks={} maxChunkBytes={} totalBytes={} truncatedLines={}",
+                                    chunks.len(),
+                                    max_chunk_bytes,
+                                    total_bytes,
+                                    truncated_lines
+                                ),
+                            );
+                            for (idx, payload) in chunks.iter().enumerate() {
                                 if read_conn_id() != tx_conn_id {
                                     return;
                                 }
-                                let batch = LogBatchMsg {
-                                    kind: "log_batch",
-                                    app: &exported.app_name,
-                                    entries: chunk,
-                                };
-                                let payload = match serde_json::to_string(&batch) {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        status_msg.set(Some(StatusMessage::SerializeError(e.to_string())));
-                                        close_channel(tx_conn_id, "log serialize error");
-                                        return;
-                                    }
-                                };
-                                if let Err(e) = send_webrtc_message(&payload) {
+                                if let Err(e) = send_webrtc_message(payload).await {
                                     status_msg.set(Some(StatusMessage::SendBatchError(decorate_send_error(e))));
                                     close_channel(tx_conn_id, "log send batch error");
                                     return;
@@ -1161,9 +1383,11 @@ pub fn P2pConnectButton(
                                 total,
                                 probe: &probe,
                             };
-                            match serde_json::to_string(&done)
-                                .map_err(|e| e.to_string())
-                                .and_then(|s| send_webrtc_message(&s))
+                            let done_res = match serde_json::to_string(&done) {
+                                Ok(s) => send_webrtc_message(&s).await,
+                                Err(e) => Err(e.to_string()),
+                            };
+                            match done_res
                             {
                                 Ok(()) => {
                                     mark_tx_done("log");
@@ -1240,7 +1464,7 @@ pub fn P2pConnectButton(
                                     shared_storage,
                                 };
                                 if let Ok(payload) = serde_json::to_string(&ack) {
-                                    let _ = send_webrtc_message(&payload);
+                                    let _ = send_webrtc_message(&payload).await;
                                 }
                                 last_rx.set(Some(RxStats {
                                     imported,
@@ -1319,7 +1543,7 @@ pub fn P2pConnectButton(
                                     ok,
                                 };
                                 if let Ok(payload) = serde_json::to_string(&ack) {
-                                    let _ = send_webrtc_message(&payload);
+                                    let _ = send_webrtc_message(&payload).await;
                                 }
                                 last_rx.set(Some(RxStats {
                                     imported,
@@ -2224,5 +2448,87 @@ mod tests {
         assert!(!should_clear_sent_logs("gun-connect", 10, Some(9), true, false));
         // Legacy peer omitting `received`: never delete
         assert!(!should_clear_sent_logs("gun-connect", 10, None, true, false));
+    }
+
+    #[test]
+    fn byte_budget_log_chunking_bounds_frames_and_truncates_oversized_utf8_line() {
+        let entries: Vec<LogEntry> = (0..10)
+            .map(|i| LogEntry {
+                id: Some(serde_json::json!(i)),
+                app: "gun-connect".to_string(),
+                level: "LOG".to_string(),
+                line: format!("line {} — árvíztűrő tükörfúrógép \"quoted\" \\path {}", i, "x".repeat(300)),
+                time: 1_700_000_000_000.0 + i as f64,
+            })
+            .collect();
+        let max_bytes = 1200;
+        let (chunks, truncated) = chunk_log_batches("gun-connect", &entries, max_bytes).unwrap();
+        assert_eq!(truncated, 0);
+        assert!(chunks.len() > 1);
+        let mut total_decoded = 0usize;
+        for c in &chunks {
+            assert!(c.len() <= max_bytes, "chunk exceeded {}B: {}B", max_bytes, c.len());
+            let msg: SyncMessage = serde_json::from_str(c).unwrap();
+            match msg {
+                SyncMessage::LogBatch { entries, .. } => total_decoded += entries.len(),
+                _ => panic!("expected LogBatch"),
+            }
+        }
+        assert_eq!(total_decoded, entries.len());
+
+        // Single oversized entry with multi-byte UTF-8 chars right across the cut boundary.
+        let giant = vec![LogEntry {
+            id: Some(serde_json::json!(99)),
+            app: "gun-connect".to_string(),
+            level: "ERR".to_string(),
+            line: "é".repeat(25_000),
+            time: 1_700_000_000_099.0,
+        }];
+        let (g_chunks, g_truncated) = chunk_log_batches("gun-connect", &giant, DEFAULT_MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(g_chunks.len(), 1);
+        assert_eq!(g_truncated, 1);
+        assert!(g_chunks[0].len() <= DEFAULT_MAX_CHUNK_BYTES);
+        let parsed: SyncMessage = serde_json::from_str(&g_chunks[0]).unwrap();
+        match parsed {
+            SyncMessage::LogBatch { entries, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].line.contains("... [truncated "));
+            }
+            _ => panic!("expected LogBatch"),
+        }
+    }
+
+    #[test]
+    fn byte_budget_gundb_chunking_splits_batches_and_isolates_oversized_node() {
+        let mut entries: Vec<(String, Value)> = (0..10)
+            .map(|i| {
+                (
+                    format!("node/{}", i),
+                    serde_json::json!({ "val": "a".repeat(200) }),
+                )
+            })
+            .collect();
+        entries.push((
+            "node/big".to_string(),
+            serde_json::json!({ "blob": "b".repeat(2000) }),
+        ));
+        let max_bytes = 900;
+        let (chunks, oversized) = chunk_gundb_batches(&entries, max_bytes).unwrap();
+        assert_eq!(oversized, 1);
+        assert!(chunks.len() > 2);
+        let mut decoded_count = 0usize;
+        for c in &chunks {
+            let msg: SyncMessage = serde_json::from_str(c).unwrap();
+            match msg {
+                SyncMessage::GunDbBatch { nodes } => {
+                    decoded_count += nodes.len();
+                    if nodes.len() > 1 {
+                        assert!(c.len() <= max_bytes);
+                    }
+                }
+                _ => panic!("expected GunDbBatch"),
+            }
+        }
+        assert_eq!(decoded_count, entries.len());
     }
 }
