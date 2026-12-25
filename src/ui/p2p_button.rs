@@ -31,13 +31,21 @@ const GUNDB_CHUNK_SIZE: usize = 20;
 const KNOWN_LOG_BRIDGES: [&str; 3] = ["__admin_log", "__gun_connect_log", "__proof_of_zsozso_log"];
 const POLL_ACTIVE_MS: u32 = 20;
 const POLL_IDLE_MS: u32 = 250;
+const BURST_SW_LOG_TIMEOUT_MS: u32 = 150;
+const STORAGE_PROBE_KEY: &str = "__zsozso_log_probe";
 
 fn default_ack_ok() -> bool {
     true
 }
 
-fn should_clear_sent_logs(app_name: &str, ok: bool) -> bool {
-    app_name != "admin" && ok
+fn should_clear_sent_logs(
+    app_name: &str,
+    total: usize,
+    received: Option<usize>,
+    ok: bool,
+    shared_storage: bool,
+) -> bool {
+    app_name != "admin" && ok && !shared_storage && received == Some(total)
 }
 
 struct LocalP2pI18n(Language);
@@ -265,13 +273,16 @@ struct LogDoneMsg<'a> {
     kind: &'static str,
     app: &'a str,
     total: usize,
+    probe: &'a str,
 }
 
 #[derive(Serialize)]
 struct LogAckMsg {
     kind: &'static str,
     imported: usize,
+    received: usize,
     ok: bool,
+    shared_storage: bool,
 }
 
 #[derive(Deserialize)]
@@ -313,12 +324,18 @@ enum SyncMessage {
     LogDone {
         app: String,
         total: usize,
+        #[serde(default)]
+        probe: String,
     },
     #[serde(rename = "log_ack")]
     LogAck {
         imported: usize,
+        #[serde(default)]
+        received: Option<usize>,
         #[serde(default = "default_ack_ok")]
         ok: bool,
+        #[serde(default)]
+        shared_storage: bool,
     },
     #[serde(rename = "gundb_batch")]
     GunDbBatch {
@@ -344,6 +361,9 @@ struct PendingTx {
 }
 
 fn encode_qr_payload(raw: &str) -> String {
+    if raw.starts_with(COMPRESSED_SIGNAL_PREFIX) {
+        return raw.to_string();
+    }
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
     if encoder.write_all(raw.as_bytes()).is_err() {
         return raw.to_string();
@@ -520,9 +540,114 @@ fn read_sender_id() -> String {
         .unwrap_or_default()
 }
 
-fn close_channel() {
+fn generate_probe_id() -> String {
+    if let Some(window) = web_sys::window() {
+        if let Ok(crypto) = Reflect::get(&window, &JsValue::from_str("crypto")) {
+            if let Ok(func) = Reflect::get(&crypto, &JsValue::from_str("randomUUID"))
+                .and_then(|v| v.dyn_into::<Function>())
+            {
+                if let Ok(val) = func.call0(&crypto) {
+                    if let Some(s) = val.as_string() {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    let ts = js_sys::Date::now() as u64;
+    let r = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+    format!("{:x}-{:08x}", ts, r)
+}
+
+fn local_storage_obj() -> Option<JsValue> {
+    let window = web_sys::window()?;
+    let ls = Reflect::get(&window, &JsValue::from_str("localStorage")).ok()?;
+    if ls.is_undefined() || ls.is_null() {
+        None
+    } else {
+        Some(ls)
+    }
+}
+
+fn set_storage_probe(probe: &str) {
+    if let Some(ls) = local_storage_obj() {
+        if let Ok(func) = Reflect::get(&ls, &JsValue::from_str("setItem"))
+            .and_then(|v| v.dyn_into::<Function>())
+        {
+            let _ = func.call2(&ls, &JsValue::from_str(STORAGE_PROBE_KEY), &JsValue::from_str(probe));
+        }
+    }
+}
+
+fn check_storage_probe(probe: &str) -> bool {
+    if probe.is_empty() {
+        return false;
+    }
+    let Some(ls) = local_storage_obj() else {
+        return false;
+    };
+    let Ok(func) = Reflect::get(&ls, &JsValue::from_str("getItem"))
+        .and_then(|v| v.dyn_into::<Function>())
+    else {
+        return false;
+    };
+    func.call1(&ls, &JsValue::from_str(STORAGE_PROBE_KEY))
+        .ok()
+        .and_then(|v| v.as_string())
+        .is_some_and(|val| val == probe)
+}
+
+fn clear_storage_probe() {
+    if let Some(ls) = local_storage_obj() {
+        if let Ok(func) = Reflect::get(&ls, &JsValue::from_str("removeItem"))
+            .and_then(|v| v.dyn_into::<Function>())
+        {
+            let _ = func.call1(&ls, &JsValue::from_str(STORAGE_PROBE_KEY));
+        }
+    }
+}
+
+fn read_status_object() -> Option<JsValue> {
+    let (bridge, func) = bridge_method("getStatus").ok()?;
+    func.call0(&bridge).ok()
+}
+
+fn read_conn_id() -> u32 {
+    let Some(obj) = read_status_object() else {
+        return 0;
+    };
+    Reflect::get(&obj, &JsValue::from_str("connId"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .map(|n| n.max(0.0) as u32)
+        .unwrap_or(0)
+}
+
+fn read_last_teardown_reason() -> Option<String> {
+    let obj = read_status_object()?;
+    Reflect::get(&obj, &JsValue::from_str("lastTeardownReason"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn decorate_send_error(err: String) -> String {
+    if err.contains("lastTeardown=") {
+        return err;
+    }
+    match read_last_teardown_reason() {
+        Some(reason) => format!("{} [lastTeardown={}]", err, reason),
+        None => err,
+    }
+}
+
+fn close_channel(conn_id: u32, reason: &str) {
     if let Ok((bridge, func)) = bridge_method("closeChannel") {
-        let _ = func.call0(&bridge);
+        if conn_id > 0 {
+            let _ = func.call2(&bridge, &JsValue::from_f64(conn_id as f64), &JsValue::from_str(reason));
+        } else {
+            let _ = func.call0(&bridge);
+        }
     }
 }
 
@@ -538,9 +663,14 @@ fn mark_tx_done(label: &str) {
     }
 }
 
-async fn wait_for_drain_and_close(timeout_ms: u32) {
+async fn wait_for_drain_and_close(conn_id: u32, timeout_ms: u32) {
     if let Ok((bridge, func)) = bridge_method("waitForDrain") {
-        if let Ok(promise_val) = func.call1(&bridge, &JsValue::from_f64(timeout_ms as f64)) {
+        let call = if conn_id > 0 {
+            func.call2(&bridge, &JsValue::from_f64(conn_id as f64), &JsValue::from_f64(timeout_ms as f64))
+        } else {
+            func.call1(&bridge, &JsValue::from_f64(timeout_ms as f64))
+        };
+        if let Ok(promise_val) = call {
             if let Ok(promise) = promise_val.dyn_into::<Promise>() {
                 let _ = JsFuture::from(promise).await;
             }
@@ -548,7 +678,7 @@ async fn wait_for_drain_and_close(timeout_ms: u32) {
     } else {
         gloo_timers::future::TimeoutFuture::new(timeout_ms).await;
     }
-    close_channel();
+    close_channel(conn_id, "burst complete");
 }
 
 async fn call_async_string_with_opt(
@@ -616,10 +746,13 @@ async fn call_accept_answer(answer: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn export_all_logs(preferred_bridge: Option<&str>) -> Result<ExportedLogs, String> {
+async fn export_all_logs(
+    preferred_bridge: Option<&str>,
+    sw_timeout_ms: u32,
+) -> Result<ExportedLogs, String> {
     let (bridge, func) = log_bridge_method(preferred_bridge, "exportAllLogs")?;
     let promise: Promise = func
-        .call0(&bridge)
+        .call1(&bridge, &JsValue::from_f64(sw_timeout_ms as f64))
         .map_err(format_js_error)?
         .dyn_into()
         .map_err(|_| "exportAllLogs() did not return a Promise".to_string())?;
@@ -812,6 +945,7 @@ pub fn P2pConnectButton(
         let bridge_name = bridge_for_future.clone();
         async move {
             let mut last = read_status();
+            let mut active_conn_id: u32 = read_conn_id();
             let mut sync_started = false;
             let mut rx_log_buf: Vec<LogEntry> = Vec::new();
             let mut rx_app = String::new();
@@ -833,16 +967,19 @@ pub fn P2pConnectButton(
                 };
                 gloo_timers::future::TimeoutFuture::new(poll_ms).await;
                 let next = read_status();
+                let next_conn_id = read_conn_id();
                 let msgs = poll_webrtc_messages();
 
-                if next != last {
+                if next != last || next_conn_id != active_conn_id {
                     last = next;
+                    active_conn_id = next_conn_id;
                     status.set(next);
                     if next.state == P2pConnectionState::Disconnected {
                         sync_started = false;
                         rx_log_buf.clear();
                         rx_app.clear();
                         rx_gundb_buf.clear();
+                        clear_storage_probe();
                         gundb_tx_total.set(0);
                         gundb_rx_imported.set(0);
                         gundb_tx_acked.set(false);
@@ -856,6 +993,7 @@ pub fn P2pConnectButton(
                 // Start sync immediately once Connected
                 if next.state == P2pConnectionState::Connected && !sync_started {
                     sync_started = true;
+                    let tx_conn_id = next_conn_id;
                     // Auto-close QR handshake modal on connect so both peers see live progress
                     if *qr_modal_open.read() {
                         qr_modal_open.set(false);
@@ -877,10 +1015,15 @@ pub fn P2pConnectButton(
                                 Ok(e) => e,
                                 Err(e) => {
                                     status_msg.set(Some(StatusMessage::ExportError(e)));
-                                    close_channel();
+                                    close_channel(tx_conn_id, "gundb export error");
                                     return;
                                 }
                             };
+                            if read_conn_id() != tx_conn_id
+                                || read_status().state != P2pConnectionState::Connected
+                            {
+                                return;
+                            }
                             let entries: Vec<(String, Value)> =
                                 exported.graph.into_iter().collect();
                             let total = if exported.node_count > 0 {
@@ -893,6 +1036,9 @@ pub fn P2pConnectButton(
                             let chunks: Vec<&[(String, Value)]> =
                                 entries.chunks(GUNDB_CHUNK_SIZE).collect();
                             for (idx, chunk) in chunks.iter().enumerate() {
+                                if read_conn_id() != tx_conn_id {
+                                    return;
+                                }
                                 let batch = GunDbBatchMsg {
                                     kind: "gundb_batch",
                                     nodes: chunk,
@@ -901,13 +1047,13 @@ pub fn P2pConnectButton(
                                     Ok(s) => s,
                                     Err(e) => {
                                         status_msg.set(Some(StatusMessage::SerializeError(e.to_string())));
-                                        close_channel();
+                                        close_channel(tx_conn_id, "gundb serialize error");
                                         return;
                                     }
                                 };
                                 if let Err(e) = send_webrtc_message(&payload) {
-                                    status_msg.set(Some(StatusMessage::SendBatchError(e)));
-                                    close_channel();
+                                    status_msg.set(Some(StatusMessage::SendBatchError(decorate_send_error(e))));
+                                    close_channel(tx_conn_id, "gundb send batch error");
                                     return;
                                 }
                                 if idx + 1 < chunks.len() {
@@ -915,6 +1061,9 @@ pub fn P2pConnectButton(
                                 }
                             }
 
+                            if read_conn_id() != tx_conn_id {
+                                return;
+                            }
                             let done = GunDbDoneMsg {
                                 kind: "gundb_done",
                                 total,
@@ -930,8 +1079,8 @@ pub fn P2pConnectButton(
                                     }
                                 }
                                 Err(e) => {
-                                    status_msg.set(Some(StatusMessage::SendDoneError(e)));
-                                    close_channel();
+                                    status_msg.set(Some(StatusMessage::SendDoneError(decorate_send_error(e))));
+                                    close_channel(tx_conn_id, "gundb send done error");
                                 }
                             }
                             if let Some(cb) = on_status {
@@ -945,18 +1094,25 @@ pub fn P2pConnectButton(
                         status_msg.set(Some(StatusMessage::Exporting));
                         spawn(async move {
                             mark_tx_start();
-                            let exported = match export_all_logs(tx_bridge.as_deref()).await {
+                            let exported = match export_all_logs(tx_bridge.as_deref(), BURST_SW_LOG_TIMEOUT_MS).await {
                                 Ok(e) => e,
                                 Err(e) => {
                                     status_msg.set(Some(StatusMessage::ExportError(e)));
-                                    close_channel();
+                                    close_channel(tx_conn_id, "log export error");
                                     return;
                                 }
                             };
+                            if read_conn_id() != tx_conn_id
+                                || read_status().state != P2pConnectionState::Connected
+                            {
+                                return;
+                            }
                             let total = exported.entries.len();
+                            // Scope deletion strictly to this app's own rows in case storage is shared.
                             let sent_ids: Vec<Value> = exported
                                 .entries
                                 .iter()
+                                .filter(|e| e.app == exported.app_name)
                                 .filter_map(|e| e.id.clone())
                                 .collect();
                             pending_tx.set(PendingTx {
@@ -968,6 +1124,9 @@ pub fn P2pConnectButton(
                             let chunks: Vec<&[LogEntry]> =
                                 exported.entries.chunks(LOG_CHUNK_SIZE).collect();
                             for (idx, chunk) in chunks.iter().enumerate() {
+                                if read_conn_id() != tx_conn_id {
+                                    return;
+                                }
                                 let batch = LogBatchMsg {
                                     kind: "log_batch",
                                     app: &exported.app_name,
@@ -977,13 +1136,13 @@ pub fn P2pConnectButton(
                                     Ok(s) => s,
                                     Err(e) => {
                                         status_msg.set(Some(StatusMessage::SerializeError(e.to_string())));
-                                        close_channel();
+                                        close_channel(tx_conn_id, "log serialize error");
                                         return;
                                     }
                                 };
                                 if let Err(e) = send_webrtc_message(&payload) {
-                                    status_msg.set(Some(StatusMessage::SendBatchError(e)));
-                                    close_channel();
+                                    status_msg.set(Some(StatusMessage::SendBatchError(decorate_send_error(e))));
+                                    close_channel(tx_conn_id, "log send batch error");
                                     return;
                                 }
                                 if idx + 1 < chunks.len() {
@@ -991,10 +1150,16 @@ pub fn P2pConnectButton(
                                 }
                             }
 
+                            if read_conn_id() != tx_conn_id {
+                                return;
+                            }
+                            let probe = generate_probe_id();
+                            set_storage_probe(&probe);
                             let done = LogDoneMsg {
                                 kind: "log_done",
                                 app: &exported.app_name,
                                 total,
+                                probe: &probe,
                             };
                             match serde_json::to_string(&done)
                                 .map_err(|e| e.to_string())
@@ -1008,8 +1173,9 @@ pub fn P2pConnectButton(
                                     }));
                                 }
                                 Err(e) => {
-                                    status_msg.set(Some(StatusMessage::SendDoneError(e)));
-                                    close_channel();
+                                    clear_storage_probe();
+                                    status_msg.set(Some(StatusMessage::SendDoneError(decorate_send_error(e))));
+                                    close_channel(tx_conn_id, "log send done error");
                                 }
                             }
                             if let Some(cb) = on_status {
@@ -1025,6 +1191,7 @@ pub fn P2pConnectButton(
 
                 // Process incoming sync messages; buffer batches in RAM and run a single import pass on *_done.
                 if !msgs.is_empty() {
+                    let msg_conn_id = active_conn_id;
                     for raw in msgs {
                         let parsed = match serde_json::from_str::<SyncMessage>(&raw) {
                             Ok(m) => m,
@@ -1045,20 +1212,32 @@ pub fn P2pConnectButton(
                                     count: rx_log_buf.len(),
                                 }));
                             }
-                            SyncMessage::LogDone { app, total } => {
+                            SyncMessage::LogDone { app, total, probe } => {
                                 let source_app = if !app.is_empty() { app } else { rx_app.clone() };
-                                let (imported, ok) = match import_logs(bridge_name.as_deref(), &rx_log_buf).await {
-                                    Ok(added) => (added, true),
-                                    Err(e) => {
-                                        status_msg.set(Some(StatusMessage::ImportError(e)));
-                                        (0, false)
+                                let received = rx_log_buf.len();
+                                let shared_storage = !probe.is_empty() && check_storage_probe(&probe);
+                                let (imported, ok) = if received != total {
+                                    status_msg.set(Some(StatusMessage::ImportError(format!(
+                                        "incomplete log burst: received {} of {}",
+                                        received, total
+                                    ))));
+                                    (0, false)
+                                } else {
+                                    match import_logs(bridge_name.as_deref(), &rx_log_buf).await {
+                                        Ok(added) => (added, true),
+                                        Err(e) => {
+                                            status_msg.set(Some(StatusMessage::ImportError(e)));
+                                            (0, false)
+                                        }
                                     }
                                 };
                                 rx_log_buf.clear();
                                 let ack = LogAckMsg {
                                     kind: "log_ack",
                                     imported,
+                                    received,
                                     ok,
+                                    shared_storage,
                                 };
                                 if let Ok(payload) = serde_json::to_string(&ack) {
                                     let _ = send_webrtc_message(&payload);
@@ -1080,12 +1259,24 @@ pub fn P2pConnectButton(
                                     cb.call(read_status());
                                 }
                                 spawn(async move {
-                                    wait_for_drain_and_close(300).await;
+                                    wait_for_drain_and_close(msg_conn_id, 300).await;
                                 });
                             }
-                            SyncMessage::LogAck { imported, ok } => {
+                            SyncMessage::LogAck {
+                                imported,
+                                received,
+                                ok,
+                                shared_storage,
+                            } => {
+                                clear_storage_probe();
                                 let tx_info = pending_tx.read().clone();
-                                let cleared = should_clear_sent_logs(&tx_info.app_name, ok);
+                                let cleared = should_clear_sent_logs(
+                                    &tx_info.app_name,
+                                    tx_info.total,
+                                    received,
+                                    ok,
+                                    shared_storage,
+                                );
                                 if cleared && !tx_info.sent_ids.is_empty() {
                                     let _ = delete_logs_by_ids(
                                         bridge_name.as_deref(),
@@ -1104,7 +1295,7 @@ pub fn P2pConnectButton(
                                     total: tx_info.total,
                                     cleared,
                                 }));
-                                close_channel();
+                                close_channel(msg_conn_id, "log ack received");
                             }
                             SyncMessage::GunDbBatch { nodes } => {
                                 rx_gundb_buf.extend(nodes);
@@ -1144,7 +1335,7 @@ pub fn P2pConnectButton(
                                 }
                                 if *gundb_tx_acked.read() {
                                     spawn(async move {
-                                        wait_for_drain_and_close(300).await;
+                                        wait_for_drain_and_close(msg_conn_id, 300).await;
                                     });
                                 }
                             }
@@ -1163,7 +1354,7 @@ pub fn P2pConnectButton(
                                 }));
                                 if *gundb_rx_done.read() {
                                     spawn(async move {
-                                        wait_for_drain_and_close(300).await;
+                                        wait_for_drain_and_close(msg_conn_id, 300).await;
                                     });
                                 }
                             }
@@ -1895,6 +2086,8 @@ mod tests {
         let compressed = encode_qr_payload(&raw);
         assert!(compressed.starts_with(COMPRESSED_SIGNAL_PREFIX));
         assert!(compressed.len() < raw.len());
+        // Idempotent when JS already compressed the signal payload.
+        assert_eq!(encode_qr_payload(&compressed), compressed);
 
         let decoded = decode_handshake_payload(&compressed).expect("should inflate cleanly");
         assert_eq!(decoded, raw);
@@ -1998,24 +2191,38 @@ mod tests {
         let legacy_log_ack = r#"{"kind":"log_ack","imported":4}"#;
         assert!(matches!(
             serde_json::from_str::<SyncMessage>(legacy_log_ack).unwrap(),
-            SyncMessage::LogAck { imported: 4, ok: true }
+            SyncMessage::LogAck { imported: 4, received: None, ok: true, shared_storage: false }
         ));
-        let failed_log_ack = r#"{"kind":"log_ack","imported":0,"ok":false}"#;
+        let failed_log_ack = r#"{"kind":"log_ack","imported":0,"received":10,"ok":false,"shared_storage":false}"#;
         assert!(matches!(
             serde_json::from_str::<SyncMessage>(failed_log_ack).unwrap(),
-            SyncMessage::LogAck { imported: 0, ok: false }
+            SyncMessage::LogAck { imported: 0, received: Some(10), ok: false, shared_storage: false }
+        ));
+        let legacy_log_done = r#"{"kind":"log_done","app":"gun-connect","total":7}"#;
+        assert!(matches!(
+            serde_json::from_str::<SyncMessage>(legacy_log_done).unwrap(),
+            SyncMessage::LogDone { ref app, total: 7, ref probe } if app == "gun-connect" && probe.is_empty()
+        ));
+        let full_log_ack = r#"{"kind":"log_ack","imported":0,"received":10,"ok":true,"shared_storage":true}"#;
+        assert!(matches!(
+            serde_json::from_str::<SyncMessage>(full_log_ack).unwrap(),
+            SyncMessage::LogAck { imported: 0, received: Some(10), ok: true, shared_storage: true }
         ));
     }
 
     #[test]
     fn should_clear_sent_logs_enforces_ack_safety_gate() {
         // admin never clears
-        assert!(!should_clear_sent_logs("admin", true));
-        // non-admin clears whenever receiver confirms ok=true (including 0 new / all deduped)
-        assert!(should_clear_sent_logs("gun-connect", true));
-        assert!(should_clear_sent_logs("proof-of-zsozso", true));
-        // non-admin keeps logs if receiver reports ok=false
-        assert!(!should_clear_sent_logs("gun-connect", false));
-        assert!(!should_clear_sent_logs("proof-of-zsozso", false));
+        assert!(!should_clear_sent_logs("admin", 10, Some(10), true, false));
+        // non-admin clears only when ok, NOT shared storage, and received == total
+        assert!(should_clear_sent_logs("gun-connect", 10, Some(10), true, false));
+        assert!(should_clear_sent_logs("proof-of-zsozso", 0, Some(0), true, false));
+        // Android shared IndexedDB: never delete even if ok=true and imported=0 or 10
+        assert!(!should_clear_sent_logs("gun-connect", 10, Some(10), true, true));
+        // Failed / aborted / partial bursts: never delete
+        assert!(!should_clear_sent_logs("gun-connect", 10, Some(10), false, false));
+        assert!(!should_clear_sent_logs("gun-connect", 10, Some(9), true, false));
+        // Legacy peer omitting `received`: never delete
+        assert!(!should_clear_sent_logs("gun-connect", 10, None, true, false));
     }
 }
