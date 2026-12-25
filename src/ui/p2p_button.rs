@@ -1,15 +1,18 @@
-//! WebRTC P2P clipboard-signaling control with explicit `Check Request` modal
-//! and chunked cross-app IndexedDB log synchronization.
+//! WebRTC P2P clipboard- and QR-signaling control with explicit modal,
+//! chunked cross-app IndexedDB log synchronization, and two-way GunDB graph sync.
 //!
 //! Does not read or write the clipboard automatically on mount. Clicking
-//! `Check Request` reads the clipboard once, classifies its content into one of
-//! 6 states relative to `window.__webrtc_bridge.getSenderId()`, and opens a
-//! modal with context-specific actions.
+//! `Check Request` (default clipboard mode) reads the clipboard once, classifies
+//! its content into one of 6 states relative to `window.__webrtc_bridge.getSenderId()`,
+//! and opens a modal with context-specific actions. Enabling `Use QR Code` switches
+//! to an in-foreground two-device QR handshake using inline SVG QR codes and
+//! `window.__qr_scanner_bridge.scan()`.
 
 use dioxus::prelude::*;
 use js_sys::{Array, Function, JSON, Promise, Reflect};
+use qrcode::{EcLevel, QrCode, render::svg};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -18,6 +21,7 @@ use crate::ui_i18n::{I18nLanguage, P2pI18n};
 
 const SIGNAL_PREFIX: &str = "ZSOZSO_RTC:";
 const LOG_CHUNK_SIZE: usize = 100;
+const GUNDB_CHUNK_SIZE: usize = 20;
 const KNOWN_LOG_BRIDGES: [&str; 2] = ["__admin_log", "__gun_connect_log"];
 
 struct LocalP2pI18n(Language);
@@ -29,6 +33,20 @@ impl I18nLanguage for LocalP2pI18n {
 }
 
 impl P2pI18n for LocalP2pI18n {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SyncMode {
+    #[default]
+    Log,
+    GunDb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QrModalStep {
+    Choose,
+    OfferQr,
+    AnswerQr,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum P2pConnectionState {
@@ -80,12 +98,14 @@ struct TxStats {
     total: usize,
     app_name: String,
     cleared: bool,
+    is_gundb: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RxStats {
     imported: usize,
     app_name: String,
+    is_gundb: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,9 +122,19 @@ enum StatusMessage {
     ImportError(String),
     SyncDone { imported: usize, total: usize, app: String },
     AckReceived { imported: usize, total: usize, cleared: bool },
+    GunDbExporting,
+    GunDbSentWaitingAck { total: usize },
+    GunDbWaitingPeer,
+    GunDbImporting { count: usize },
+    GunDbSyncDone { imported: usize, total: usize },
+    GunDbAckReceived { imported: usize, total: usize },
+    GunDbAnswerAccepted,
     AnswerCopied(usize),
     AnswerAccepted,
     OfferCopied(usize),
+    QrOfferShown,
+    QrAnswerShown,
+    QrCancelled,
     ClipboardCleared,
     ClearFailed(String),
 }
@@ -133,9 +163,23 @@ impl StatusMessage {
                 };
                 i18n.p2p_fmt_ack_received(*imported, *total, action)
             }
+            StatusMessage::GunDbExporting => i18n.p2p_msg_gundb_exporting().to_string(),
+            StatusMessage::GunDbSentWaitingAck { total } => i18n.p2p_fmt_gundb_sent_waiting_ack(*total),
+            StatusMessage::GunDbWaitingPeer => i18n.p2p_msg_gundb_waiting_peer().to_string(),
+            StatusMessage::GunDbImporting { count } => i18n.p2p_fmt_gundb_importing(*count),
+            StatusMessage::GunDbSyncDone { imported, total } => {
+                i18n.p2p_fmt_gundb_sync_done(*imported, *total)
+            }
+            StatusMessage::GunDbAckReceived { imported, total } => {
+                i18n.p2p_fmt_gundb_ack_received(*imported, *total)
+            }
+            StatusMessage::GunDbAnswerAccepted => i18n.p2p_msg_gundb_answer_accepted().to_string(),
             StatusMessage::AnswerCopied(len) => i18n.p2p_fmt_answer_copied(*len),
             StatusMessage::AnswerAccepted => i18n.p2p_msg_answer_accepted().to_string(),
             StatusMessage::OfferCopied(len) => i18n.p2p_fmt_offer_copied(*len),
+            StatusMessage::QrOfferShown => i18n.p2p_msg_qr_offer_shown().to_string(),
+            StatusMessage::QrAnswerShown => i18n.p2p_msg_qr_answer_shown().to_string(),
+            StatusMessage::QrCancelled => i18n.p2p_msg_qr_cancelled().to_string(),
             StatusMessage::ClipboardCleared => i18n.p2p_msg_clipboard_cleared().to_string(),
             StatusMessage::ClearFailed(e) => i18n.p2p_fmt_clear_failed(e),
         }
@@ -148,6 +192,8 @@ enum ModalError {
     AnswerError(String),
     ConnectError(String),
     OfferError(String),
+    QrError(String),
+    ScanError(String),
     ClearFailed(String),
 }
 
@@ -158,6 +204,8 @@ impl ModalError {
             ModalError::AnswerError(e) => i18n.p2p_fmt_answer_error(e),
             ModalError::ConnectError(e) => i18n.p2p_fmt_connect_error(e),
             ModalError::OfferError(e) => i18n.p2p_fmt_offer_error(e),
+            ModalError::QrError(e) => i18n.p2p_fmt_qr_error(e),
+            ModalError::ScanError(e) => i18n.p2p_fmt_scan_error(e),
             ModalError::ClearFailed(e) => i18n.p2p_fmt_clear_failed(e),
         }
     }
@@ -210,6 +258,32 @@ struct LogAckMsg {
 }
 
 #[derive(Deserialize)]
+struct ExportedGunGraph {
+    #[serde(default)]
+    graph: Map<String, Value>,
+    #[serde(default, rename = "nodeCount")]
+    node_count: usize,
+}
+
+#[derive(Serialize)]
+struct GunDbBatchMsg<'a> {
+    kind: &'static str,
+    nodes: &'a [(String, Value)],
+}
+
+#[derive(Serialize)]
+struct GunDbDoneMsg {
+    kind: &'static str,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct GunDbAckMsg {
+    kind: &'static str,
+    imported: usize,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind")]
 enum SyncMessage {
     #[serde(rename = "log_batch")]
@@ -224,6 +298,18 @@ enum SyncMessage {
     },
     #[serde(rename = "log_ack")]
     LogAck {
+        imported: usize,
+    },
+    #[serde(rename = "gundb_batch")]
+    GunDbBatch {
+        nodes: Vec<(String, Value)>,
+    },
+    #[serde(rename = "gundb_done")]
+    GunDbDone {
+        total: usize,
+    },
+    #[serde(rename = "gundb_ack")]
+    GunDbAck {
         imported: usize,
     },
 }
@@ -449,6 +535,66 @@ async fn delete_logs_by_ids(preferred_bridge: Option<&str>, ids: &[Value]) -> Re
     Ok(())
 }
 
+async fn export_gun_graph() -> Result<ExportedGunGraph, String> {
+    let (bridge, func) = global_bridge_method("__gun_bridge", "exportGunGraph")?;
+    let promise: Promise = func
+        .call0(&bridge)
+        .map_err(format_js_error)?
+        .dyn_into()
+        .map_err(|_| "exportGunGraph() did not return a Promise".to_string())?;
+    let val = JsFuture::from(promise).await.map_err(format_js_error)?;
+    let json = JSON::stringify(&val)
+        .map_err(format_js_error)?
+        .as_string()
+        .ok_or_else(|| "exportGunGraph() returned non-serializable value".to_string())?;
+    serde_json::from_str::<ExportedGunGraph>(&json)
+        .map_err(|e| format!("exportGunGraph() parse error: {}", e))
+}
+
+async fn import_gun_graph(nodes: &[(String, Value)]) -> Result<usize, String> {
+    if nodes.is_empty() {
+        return Ok(0);
+    }
+    let mut map = Map::with_capacity(nodes.len());
+    for (soul, node) in nodes {
+        map.insert(soul.clone(), node.clone());
+    }
+    let json = serde_json::to_string(&Value::Object(map))
+        .map_err(|e| format!("importGunGraph() serialize error: {}", e))?;
+    let js_payload = JSON::parse(&json).map_err(format_js_error)?;
+    let (bridge, func) = global_bridge_method("__gun_bridge", "importGunGraph")?;
+    let promise: Promise = func
+        .call1(&bridge, &js_payload)
+        .map_err(format_js_error)?
+        .dyn_into()
+        .map_err(|_| "importGunGraph() did not return a Promise".to_string())?;
+    let val = JsFuture::from(promise).await.map_err(format_js_error)?;
+    Ok(val.as_f64().unwrap_or(0.0) as usize)
+}
+
+async fn scan_qr_code() -> Result<String, String> {
+    let (bridge, func) = global_bridge_method("__qr_scanner_bridge", "scan")?;
+    let promise: Promise = func
+        .call0(&bridge)
+        .map_err(format_js_error)?
+        .dyn_into()
+        .map_err(|_| "scan() did not return a Promise".to_string())?;
+    let val = JsFuture::from(promise).await.map_err(format_js_error)?;
+    val.as_string()
+        .ok_or_else(|| "scan() returned non-string".to_string())
+}
+
+fn render_qr_svg(data: &str) -> Result<String, String> {
+    let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::L)
+        .map_err(|e| e.to_string())?;
+    Ok(code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .max_dimensions(300, 300)
+        .quiet_zone(true)
+        .build())
+}
+
 async fn write_clipboard(text: &str) -> Result<(), String> {
     let window = web_sys::window().ok_or("No window object")?;
     let promise = window.navigator().clipboard().write_text(text);
@@ -474,9 +620,9 @@ fn badge_visuals(state: P2pConnectionState, i18n: &dyn P2pI18n) -> (&'static str
     }
 }
 
-/// Single-button (`Check Request`) WebRTC clipboard-signaling panel with
-/// context-aware modal, chunked cross-app IndexedDB log synchronization, and
-/// reactive 5-language i18n driven by `language`.
+/// WebRTC P2P signaling panel supporting Clipboard (`Check Request`) and
+/// in-foreground QR Code handshakes, with selectable `Log Sync` or two-way
+/// `GunDB Sync` modes and reactive 5-language i18n driven by `language`.
 #[component]
 pub fn P2pConnectButton(
     language: Signal<Language>,
@@ -488,19 +634,36 @@ pub fn P2pConnectButton(
     let mut status_msg: Signal<Option<StatusMessage>> = use_signal(|| None);
     let mut busy = use_signal(|| false);
 
-    // Modal state
+    // Controls: Sync Mode ListBox + QR Handshake CheckBox
+    let mut sync_mode = use_signal(SyncMode::default);
+    let mut use_qr = use_signal(|| false);
+
+    // Clipboard modal state
     let mut modal_open = use_signal(|| false);
     let mut modal_kind = use_signal(|| ClipboardKind::Empty);
     let mut modal_clip_text = use_signal(String::new);
     let mut modal_error: Signal<Option<ModalError>> = use_signal(|| None);
     let mut modal_copy_fallback = use_signal(String::new);
 
+    // QR handshake modal state
+    let mut qr_modal_open = use_signal(|| false);
+    let mut qr_step = use_signal(|| QrModalStep::Choose);
+    let mut qr_svg = use_signal(String::new);
+    let mut qr_raw = use_signal(String::new);
+    let mut qr_error: Signal<Option<ModalError>> = use_signal(|| None);
+
     // Persistent transfer stats (never cleared on disconnect)
     let mut last_tx: Signal<Option<TxStats>> = use_signal(|| None);
     let mut last_rx: Signal<Option<RxStats>> = use_signal(|| None);
     let mut pending_tx = use_signal(PendingTx::default);
 
-    // Poll getStatus() and incoming messages every 250ms; drive chunked Log Sync.
+    // Two-way GunDB sync tracking
+    let mut gundb_tx_total = use_signal(|| 0usize);
+    let mut gundb_rx_imported = use_signal(|| 0usize);
+    let mut gundb_tx_acked = use_signal(|| false);
+    let mut gundb_rx_done = use_signal(|| false);
+
+    // Poll getStatus() and incoming messages every 250ms; drive Log Sync or two-way GunDB Sync.
     let bridge_for_future = log_bridge.clone();
     use_future(move || {
         let bridge_name = bridge_for_future.clone();
@@ -527,16 +690,101 @@ pub fn P2pConnectButton(
                         sync_started = false;
                         rx_imported = 0;
                         rx_app.clear();
+                        gundb_tx_total.set(0);
+                        gundb_rx_imported.set(0);
+                        gundb_tx_acked.set(false);
+                        gundb_rx_done.set(false);
                     }
                     if let Some(cb) = on_status {
                         cb.call(next);
                     }
                 }
 
-                // Responder (Provider): export local IndexedDB logs & send in chunks
+                // Start sync immediately once Connected
                 if next.state == P2pConnectionState::Connected && !sync_started {
                     sync_started = true;
-                    if next.role == P2pRole::Responder {
+                    // Auto-close QR handshake modal on connect so both peers see live progress
+                    if *qr_modal_open.read() {
+                        qr_modal_open.set(false);
+                        qr_error.set(None);
+                    }
+                    let active_mode = *sync_mode.read();
+
+                    if active_mode == SyncMode::GunDb {
+                        // Two-way GunDB sync: both peers export & send their local graph
+                        gundb_tx_total.set(0);
+                        gundb_rx_imported.set(0);
+                        gundb_tx_acked.set(false);
+                        gundb_rx_done.set(false);
+                        status_msg.set(Some(StatusMessage::GunDbExporting));
+                        spawn(async move {
+                            let exported = match export_gun_graph().await {
+                                Ok(e) => e,
+                                Err(e) => {
+                                    status_msg.set(Some(StatusMessage::ExportError(e)));
+                                    close_channel();
+                                    return;
+                                }
+                            };
+                            let entries: Vec<(String, Value)> =
+                                exported.graph.into_iter().collect();
+                            let total = if exported.node_count > 0 {
+                                exported.node_count
+                            } else {
+                                entries.len()
+                            };
+                            gundb_tx_total.set(total);
+
+                            let chunks: Vec<&[(String, Value)]> =
+                                entries.chunks(GUNDB_CHUNK_SIZE).collect();
+                            for (idx, chunk) in chunks.iter().enumerate() {
+                                let batch = GunDbBatchMsg {
+                                    kind: "gundb_batch",
+                                    nodes: chunk,
+                                };
+                                let payload = match serde_json::to_string(&batch) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::SerializeError(e.to_string())));
+                                        close_channel();
+                                        return;
+                                    }
+                                };
+                                if let Err(e) = send_webrtc_message(&payload) {
+                                    status_msg.set(Some(StatusMessage::SendBatchError(e)));
+                                    close_channel();
+                                    return;
+                                }
+                                if idx + 1 < chunks.len() {
+                                    gloo_timers::future::TimeoutFuture::new(10).await;
+                                }
+                            }
+
+                            let done = GunDbDoneMsg {
+                                kind: "gundb_done",
+                                total,
+                            };
+                            match serde_json::to_string(&done)
+                                .map_err(|e| e.to_string())
+                                .and_then(|s| send_webrtc_message(&s))
+                            {
+                                Ok(()) => {
+                                    if !*gundb_tx_acked.read() {
+                                        status_msg.set(Some(StatusMessage::GunDbSentWaitingAck { total }));
+                                    }
+                                }
+                                Err(e) => {
+                                    status_msg.set(Some(StatusMessage::SendDoneError(e)));
+                                    close_channel();
+                                }
+                            }
+                            if let Some(cb) = on_status {
+                                cb.call(read_status());
+                            }
+                        });
+                        status_msg.set(Some(StatusMessage::GunDbWaitingPeer));
+                    } else if next.role == P2pRole::Responder {
+                        // Log Sync Responder (Provider): export local IndexedDB logs & send in chunks
                         let tx_bridge = bridge_name.clone();
                         status_msg.set(Some(StatusMessage::Exporting));
                         spawn(async move {
@@ -658,6 +906,7 @@ pub fn P2pConnectButton(
                                 last_rx.set(Some(RxStats {
                                     imported: rx_imported,
                                     app_name: source_app.clone(),
+                                    is_gundb: false,
                                 }));
                                 status_msg.set(Some(StatusMessage::SyncDone {
                                     imported: rx_imported,
@@ -692,6 +941,7 @@ pub fn P2pConnectButton(
                                     total: tx_info.total,
                                     app_name: tx_info.app_name,
                                     cleared,
+                                    is_gundb: false,
                                 }));
                                 status_msg.set(Some(StatusMessage::AckReceived {
                                     imported,
@@ -699,6 +949,66 @@ pub fn P2pConnectButton(
                                     cleared,
                                 }));
                                 close_channel();
+                            }
+                            SyncMessage::GunDbBatch { nodes } => {
+                                match import_gun_graph(&nodes).await {
+                                    Ok(merged) => {
+                                        let total_rx = *gundb_rx_imported.read() + merged;
+                                        gundb_rx_imported.set(total_rx);
+                                        status_msg.set(Some(StatusMessage::GunDbImporting {
+                                            count: total_rx,
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::ImportError(e)));
+                                    }
+                                }
+                            }
+                            SyncMessage::GunDbDone { total } => {
+                                let imported = *gundb_rx_imported.read();
+                                let ack = GunDbAckMsg {
+                                    kind: "gundb_ack",
+                                    imported,
+                                };
+                                if let Ok(payload) = serde_json::to_string(&ack) {
+                                    let _ = send_webrtc_message(&payload);
+                                }
+                                last_rx.set(Some(RxStats {
+                                    imported,
+                                    app_name: "gundb".to_string(),
+                                    is_gundb: true,
+                                }));
+                                gundb_rx_done.set(true);
+                                status_msg.set(Some(StatusMessage::GunDbSyncDone {
+                                    imported,
+                                    total,
+                                }));
+                                if *gundb_tx_acked.read() {
+                                    spawn(async move {
+                                        gloo_timers::future::TimeoutFuture::new(300).await;
+                                        close_channel();
+                                    });
+                                }
+                            }
+                            SyncMessage::GunDbAck { imported } => {
+                                let tx_total = *gundb_tx_total.read();
+                                last_tx.set(Some(TxStats {
+                                    total: tx_total,
+                                    app_name: "gundb".to_string(),
+                                    cleared: false,
+                                    is_gundb: true,
+                                }));
+                                gundb_tx_acked.set(true);
+                                status_msg.set(Some(StatusMessage::GunDbAckReceived {
+                                    imported,
+                                    total: tx_total,
+                                }));
+                                if *gundb_rx_done.read() {
+                                    spawn(async move {
+                                        gloo_timers::future::TimeoutFuture::new(300).await;
+                                        close_channel();
+                                    });
+                                }
                             }
                         }
                     }
@@ -713,24 +1023,44 @@ pub fn P2pConnectButton(
     let i18n = LocalP2pI18n(*language.read());
     let current = *status.read();
     let is_busy = *busy.read();
+    let active_mode = *sync_mode.read();
+    let use_qr_val = *use_qr.read();
+    let mode_value = match active_mode {
+        SyncMode::Log => "log",
+        SyncMode::GunDb => "gundb",
+    };
     let (badge_label, badge_color, badge_bg) = badge_visuals(current.state, &i18n);
     let wrapper_class = class.unwrap_or_default();
     let tx_display = last_tx.read().as_ref().map(|tx| {
-        let action = if tx.cleared {
-            i18n.p2p_action_cleared()
+        if tx.is_gundb {
+            i18n.p2p_fmt_gundb_tx_stats(tx.total)
         } else {
-            i18n.p2p_action_kept()
-        };
-        i18n.p2p_fmt_tx_stats(tx.total, &tx.app_name, action)
+            let action = if tx.cleared {
+                i18n.p2p_action_cleared()
+            } else {
+                i18n.p2p_action_kept()
+            };
+            i18n.p2p_fmt_tx_stats(tx.total, &tx.app_name, action)
+        }
     });
-    let rx_display = last_rx
-        .read()
-        .as_ref()
-        .map(|rx| i18n.p2p_fmt_rx_stats(rx.imported, &rx.app_name));
+    let rx_display = last_rx.read().as_ref().map(|rx| {
+        if rx.is_gundb {
+            i18n.p2p_fmt_gundb_rx_stats(rx.imported)
+        } else {
+            i18n.p2p_fmt_rx_stats(rx.imported, &rx.app_name)
+        }
+    });
     let has_sync_stats = tx_display.is_some() || rx_display.is_some();
     let status_text = status_msg.read().as_ref().map(|m| m.format(&i18n));
     let modal_error_text = modal_error.read().as_ref().map(|e| e.format(&i18n));
+    let qr_error_text = qr_error.read().as_ref().map(|e| e.format(&i18n));
     let detected_kind = *modal_kind.read();
+    let current_qr_step = *qr_step.read();
+    let primary_btn_label = if use_qr_val {
+        i18n.btn_p2p_qr_handshake()
+    } else {
+        i18n.btn_p2p_check_request()
+    };
 
     rsx! {
         div {
@@ -746,25 +1076,65 @@ pub fn P2pConnectButton(
                 }
             }
 
-            // Single primary action button
+            // Sync Mode ListBox + QR Handshake CheckBox
+            div { style: "display: flex; align-items: center; gap: 10px; flex-wrap: wrap;",
+                label { style: "display: flex; align-items: center; gap: 6px; font-size: 0.82em; color: #495057; flex: 1; min-width: 150px;",
+                    span { style: "white-space: nowrap; font-weight: bold;", "{i18n.p2p_lbl_sync_mode()}:" }
+                    select {
+                        style: "flex: 1; padding: 5px 8px; border: 1px solid #ced4da; border-radius: 6px; background: white; font-size: 0.95em; color: #212529;",
+                        disabled: is_busy,
+                        value: "{mode_value}",
+                        onchange: move |evt| {
+                            let next = match evt.value().as_str() {
+                                "gundb" => SyncMode::GunDb,
+                                _ => SyncMode::Log,
+                            };
+                            sync_mode.set(next);
+                        },
+                        option { value: "log", "{i18n.p2p_mode_log_sync()}" }
+                        option { value: "gundb", "{i18n.p2p_mode_gundb_sync()}" }
+                    }
+                }
+                label { style: "display: flex; align-items: center; gap: 5px; font-size: 0.82em; color: #495057; cursor: pointer; white-space: nowrap;",
+                    input {
+                        r#type: "checkbox",
+                        checked: use_qr_val,
+                        disabled: is_busy,
+                        onchange: move |evt| {
+                            use_qr.set(evt.checked());
+                        }
+                    }
+                    "{i18n.p2p_chk_use_qr()}"
+                }
+            }
+
+            // Single primary action button (Clipboard flow or QR Handshake flow)
             button {
                 style: "width: 100%; padding: 11px 14px; background: #0d6efd; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 0.95em; font-weight: bold;",
                 disabled: is_busy,
                 onclick: move |_| {
-                    spawn(async move {
-                        busy.set(true);
-                        modal_error.set(None);
-                        modal_copy_fallback.set(String::new());
-                        let own_id = read_sender_id();
-                        let clip = read_clipboard().await.unwrap_or_default();
-                        let kind = classify_clipboard(&clip, &own_id);
-                        modal_clip_text.set(clip);
-                        modal_kind.set(kind);
-                        modal_open.set(true);
-                        busy.set(false);
-                    });
+                    if *use_qr.read() {
+                        qr_step.set(QrModalStep::Choose);
+                        qr_svg.set(String::new());
+                        qr_raw.set(String::new());
+                        qr_error.set(None);
+                        qr_modal_open.set(true);
+                    } else {
+                        spawn(async move {
+                            busy.set(true);
+                            modal_error.set(None);
+                            modal_copy_fallback.set(String::new());
+                            let own_id = read_sender_id();
+                            let clip = read_clipboard().await.unwrap_or_default();
+                            let kind = classify_clipboard(&clip, &own_id);
+                            modal_clip_text.set(clip);
+                            modal_kind.set(kind);
+                            modal_open.set(true);
+                            busy.set(false);
+                        });
+                    }
                 },
-                "{i18n.btn_p2p_check_request()}"
+                "{primary_btn_label}"
             }
 
             // Persistent Last TX / RX output box (never cleared on disconnect)
@@ -871,7 +1241,12 @@ pub fn P2pConnectButton(
                                             Ok(()) => {
                                                 modal_open.set(false);
                                                 modal_clip_text.set(String::new());
-                                                status_msg.set(Some(StatusMessage::AnswerAccepted));
+                                                let msg = if *sync_mode.read() == SyncMode::GunDb {
+                                                    StatusMessage::GunDbAnswerAccepted
+                                                } else {
+                                                    StatusMessage::AnswerAccepted
+                                                };
+                                                status_msg.set(Some(msg));
                                             }
                                             Err(e) => {
                                                 modal_error.set(Some(ModalError::ConnectError(e)));
@@ -977,6 +1352,192 @@ pub fn P2pConnectButton(
                 }
             }
         }
+        // In-foreground QR Code handshake modal (two-device P2P without background freeze)
+        if *qr_modal_open.read() {
+            div { style: "position: fixed; inset: 0; background: rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: center; z-index: 2550; padding: 16px; box-sizing: border-box;",
+                div { style: "background: white; border-radius: 12px; padding: 24px; max-width: 360px; width: 100%; box-shadow: 0 8px 32px rgba(0,0,0,0.3); text-align: center; display: flex; flex-direction: column; gap: 12px;",
+                    h3 { style: "margin: 0; font-size: 1.05em; color: #333;", "{i18n.p2p_qr_modal_title()}" }
+
+                    if current_qr_step == QrModalStep::OfferQr {
+                        p { style: "margin: 0; font-size: 0.84em; color: #495057;",
+                            "{i18n.p2p_qr_offer_ready()}"
+                        }
+                    } else if current_qr_step == QrModalStep::AnswerQr {
+                        p { style: "margin: 0; font-size: 0.84em; color: #495057;",
+                            "{i18n.p2p_qr_answer_ready()}"
+                        }
+                    }
+
+                    if !qr_svg.read().is_empty() {
+                        div {
+                            style: "display: inline-block; margin: 0 auto; padding: 10px; background: white; border: 1px solid #dee2e6; border-radius: 10px;",
+                            dangerous_inner_html: "{qr_svg}",
+                        }
+                    } else if !qr_raw.read().is_empty() {
+                        textarea {
+                            style: "width: 100%; height: 64px; font-family: monospace; font-size: 0.72em; padding: 6px; border: 1px solid #ced4da; border-radius: 4px; box-sizing: border-box;",
+                            readonly: true,
+                            value: "{qr_raw}",
+                        }
+                    }
+
+                    if let Some(err) = qr_error_text {
+                        p { style: "margin: 0; font-size: 0.78em; color: #dc3545; word-break: break-word;",
+                            "{err}"
+                        }
+                    }
+
+                    div { style: "display: flex; flex-direction: column; gap: 8px;",
+                        if current_qr_step == QrModalStep::Choose {
+                            button {
+                                style: "width: 100%; padding: 11px 16px; background: #0d6efd; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
+                                disabled: is_busy,
+                                onclick: move |_| {
+                                    spawn(async move {
+                                        busy.set(true);
+                                        qr_error.set(None);
+                                        qr_svg.set(String::new());
+                                        qr_raw.set(String::new());
+                                        match call_async_string("createOffer", None).await {
+                                            Ok(offer) => {
+                                                match render_qr_svg(&offer) {
+                                                    Ok(svg_markup) => qr_svg.set(svg_markup),
+                                                    Err(e) => {
+                                                        qr_raw.set(offer);
+                                                        qr_error.set(Some(ModalError::QrError(e)));
+                                                    }
+                                                }
+                                                qr_step.set(QrModalStep::OfferQr);
+                                                status_msg.set(Some(StatusMessage::QrOfferShown));
+                                            }
+                                            Err(e) => {
+                                                qr_error.set(Some(ModalError::OfferError(e)));
+                                            }
+                                        }
+                                        let next = read_status();
+                                        status.set(next);
+                                        if let Some(cb) = on_status {
+                                            cb.call(next);
+                                        }
+                                        busy.set(false);
+                                    });
+                                },
+                                "{i18n.btn_p2p_qr_create_offer()}"
+                            }
+                            button {
+                                style: "width: 100%; padding: 11px 16px; background: #6f42c1; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
+                                disabled: is_busy,
+                                onclick: move |_| {
+                                    spawn(async move {
+                                        busy.set(true);
+                                        qr_error.set(None);
+                                        qr_svg.set(String::new());
+                                        qr_raw.set(String::new());
+                                        match scan_qr_code().await {
+                                            Ok(scanned) => {
+                                                let own_id = read_sender_id();
+                                                if classify_clipboard(&scanned, &own_id) != ClipboardKind::ForeignOffer {
+                                                    qr_error.set(Some(ModalError::ScanError("expected peer Offer QR".to_string())));
+                                                } else {
+                                                    match call_async_string("acceptOffer", Some(&scanned)).await {
+                                                        Ok(answer) => {
+                                                            match render_qr_svg(&answer) {
+                                                                Ok(svg_markup) => qr_svg.set(svg_markup),
+                                                                Err(e) => {
+                                                                    qr_raw.set(answer);
+                                                                    qr_error.set(Some(ModalError::QrError(e)));
+                                                                }
+                                                            }
+                                                            qr_step.set(QrModalStep::AnswerQr);
+                                                            status_msg.set(Some(StatusMessage::QrAnswerShown));
+                                                        }
+                                                        Err(e) => {
+                                                            qr_error.set(Some(ModalError::AnswerError(e)));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) if e == "cancelled" => {
+                                                status_msg.set(Some(StatusMessage::QrCancelled));
+                                            }
+                                            Err(e) => {
+                                                qr_error.set(Some(ModalError::ScanError(e)));
+                                            }
+                                        }
+                                        let next = read_status();
+                                        status.set(next);
+                                        if let Some(cb) = on_status {
+                                            cb.call(next);
+                                        }
+                                        busy.set(false);
+                                    });
+                                },
+                                "{i18n.btn_p2p_qr_scan_offer()}"
+                            }
+                        }
+
+                        if current_qr_step == QrModalStep::OfferQr {
+                            button {
+                                style: "width: 100%; padding: 11px 16px; background: #198754; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.95em; cursor: pointer;",
+                                disabled: is_busy,
+                                onclick: move |_| {
+                                    spawn(async move {
+                                        busy.set(true);
+                                        qr_error.set(None);
+                                        match scan_qr_code().await {
+                                            Ok(scanned) => {
+                                                let own_id = read_sender_id();
+                                                if classify_clipboard(&scanned, &own_id) != ClipboardKind::ForeignAnswer {
+                                                    qr_error.set(Some(ModalError::ScanError("expected peer Answer QR".to_string())));
+                                                } else {
+                                                    match call_accept_answer(&scanned).await {
+                                                        Ok(()) => {
+                                                            qr_modal_open.set(false);
+                                                            let msg = if *sync_mode.read() == SyncMode::GunDb {
+                                                                StatusMessage::GunDbAnswerAccepted
+                                                            } else {
+                                                                StatusMessage::AnswerAccepted
+                                                            };
+                                                            status_msg.set(Some(msg));
+                                                        }
+                                                        Err(e) => {
+                                                            qr_error.set(Some(ModalError::ConnectError(e)));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) if e == "cancelled" => {
+                                                status_msg.set(Some(StatusMessage::QrCancelled));
+                                            }
+                                            Err(e) => {
+                                                qr_error.set(Some(ModalError::ScanError(e)));
+                                            }
+                                        }
+                                        let next = read_status();
+                                        status.set(next);
+                                        if let Some(cb) = on_status {
+                                            cb.call(next);
+                                        }
+                                        busy.set(false);
+                                    });
+                                },
+                                "{i18n.btn_p2p_qr_scan_answer()}"
+                            }
+                        }
+
+                        button {
+                            style: "width: 100%; padding: 10px 16px; background: #6c757d; color: white; border: none; border-radius: 6px; font-weight: bold; font-size: 0.9em; cursor: pointer;",
+                            disabled: is_busy,
+                            onclick: move |_| {
+                                qr_modal_open.set(false);
+                                qr_error.set(None);
+                            },
+                            "{i18n.btn_p2p_cancel()}"
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1034,5 +1595,51 @@ mod tests {
         assert!(StatusMessage::AckReceived { imported: 3, total: 5, cleared: true }
             .format(&hu)
             .contains("törölve"));
+        assert!(StatusMessage::GunDbSyncDone { imported: 2, total: 4 }
+            .format(&en)
+            .contains("GunDB"));
+        assert!(StatusMessage::GunDbAckReceived { imported: 2, total: 4 }
+            .format(&hu)
+            .contains("GunDB"));
+    }
+
+    #[test]
+    fn render_qr_svg_produces_valid_svg_and_handles_oversize() {
+        let sample = r#"ZSOZSO_RTC:{"type":"offer","senderId":"abc-123","sdp":"v=0\r\no=- 1 1 IN IP4 127.0.0.1"}"#;
+        let svg = render_qr_svg(sample).expect("valid offer should encode as SVG QR");
+        assert!(svg.contains("<svg") && svg.contains("</svg>"));
+        let oversize = "x".repeat(4000);
+        assert!(render_qr_svg(&oversize).is_err());
+    }
+
+    #[test]
+    fn gundb_sync_messages_roundtrip_serde() {
+        let batch_json = serde_json::to_string(&SyncMessage::GunDbBatch {
+            nodes: vec![(
+                "users/alice".to_string(),
+                serde_json::json!({ "_": { "#": "users/alice", ">": { "name": 1 } }, "name": "Alice" }),
+            )],
+        })
+        .unwrap();
+        let parsed: SyncMessage = serde_json::from_str(&batch_json).unwrap();
+        match parsed {
+            SyncMessage::GunDbBatch { nodes } => {
+                assert_eq!(nodes.len(), 1);
+                assert_eq!(nodes[0].0, "users/alice");
+            }
+            _ => panic!("expected GunDbBatch"),
+        }
+
+        let done_json = serde_json::to_string(&SyncMessage::GunDbDone { total: 5 }).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<SyncMessage>(&done_json).unwrap(),
+            SyncMessage::GunDbDone { total: 5 }
+        ));
+
+        let ack_json = serde_json::to_string(&SyncMessage::GunDbAck { imported: 3 }).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<SyncMessage>(&ack_json).unwrap(),
+            SyncMessage::GunDbAck { imported: 3 }
+        ));
     }
 }

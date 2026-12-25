@@ -420,6 +420,256 @@ pub trait P2pI18n: I18nLanguage {
         }
     }
 
+    fn p2p_lbl_sync_mode(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Szinkronizálás",
+            Language::French => "Mode de synchro",
+            Language::German => "Sync-Modus",
+            Language::Spanish => "Modo de sincro",
+            _ => "Sync Mode",
+        }
+    }
+
+    fn p2p_mode_log_sync(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Napló szinkron",
+            Language::French => "Synchro journaux",
+            Language::German => "Protokoll-Sync",
+            Language::Spanish => "Sincro registros",
+            _ => "Log Sync",
+        }
+    }
+
+    fn p2p_mode_gundb_sync(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "GunDB szinkron",
+            Language::French => "Synchro GunDB",
+            Language::German => "GunDB-Sync",
+            Language::Spanish => "Sincro GunDB",
+            _ => "GunDB Sync",
+        }
+    }
+
+    fn p2p_chk_use_qr(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "QR-kód használata",
+            Language::French => "Utiliser QR code",
+            Language::German => "QR-Code nutzen",
+            Language::Spanish => "Usar código QR",
+            _ => "Use QR Code",
+        }
+    }
+
+    fn btn_p2p_qr_handshake(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "QR kézfogás",
+            Language::French => "Poignée de main QR",
+            Language::German => "QR-Handshake",
+            Language::Spanish => "Enlace QR",
+            _ => "QR Handshake",
+        }
+    }
+
+    fn p2p_qr_modal_title(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "P2P QR kézfogás",
+            Language::French => "Poignée de main P2P QR",
+            Language::German => "P2P-QR-Handshake",
+            Language::Spanish => "Enlace P2P QR",
+            _ => "P2P QR Handshake",
+        }
+    }
+
+    fn p2p_qr_offer_ready(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Mutasd ezt az ajánlat QR-t a másik eszköznek, majd olvasd be a válasz QR-ját.",
+            Language::French => "Montrez ce QR d'offre à l'autre appareil, puis scannez son QR de réponse.",
+            Language::German => "Zeige diesen Angebots-QR dem anderen Gerät und scanne dann dessen Antwort-QR.",
+            Language::Spanish => "Muestra este QR de oferta al otro dispositivo y luego escanea su QR de respuesta.",
+            _ => "Show this Offer QR to the peer device, then scan their Answer QR.",
+        }
+    }
+
+    fn p2p_qr_answer_ready(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Mutasd ezt a válasz QR-t a kezdeményező eszköznek, és hagyd nyitva ezt a képernyőt.",
+            Language::French => "Montrez ce QR de réponse à l'appareil initiateur et gardez cet écran ouvert.",
+            Language::German => "Zeige diesen Antwort-QR dem initiierenden Gerät und lasse diesen Bildschirm offen.",
+            Language::Spanish => "Muestra este QR de respuesta al dispositivo iniciador y mantén esta pantalla abierta.",
+            _ => "Show this Answer QR to the initiating device and keep this screen open.",
+        }
+    }
+
+    fn btn_p2p_qr_create_offer(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Ajánlat QR mutatása",
+            Language::French => "Afficher QR d'offre",
+            Language::German => "Angebots-QR zeigen",
+            Language::Spanish => "Mostrar QR de oferta",
+            _ => "Show Offer QR",
+        }
+    }
+
+    fn btn_p2p_qr_scan_offer(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Ajánlat QR beolvasása",
+            Language::French => "Scanner QR d'offre",
+            Language::German => "Angebots-QR scannen",
+            Language::Spanish => "Escanear QR de oferta",
+            _ => "Scan Offer QR",
+        }
+    }
+
+    fn btn_p2p_qr_scan_answer(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Válasz QR beolvasása",
+            Language::French => "Scanner QR de réponse",
+            Language::German => "Antwort-QR scannen",
+            Language::Spanish => "Escanear QR de respuesta",
+            _ => "Scan Answer QR",
+        }
+    }
+
+    fn p2p_fmt_qr_error(&self, e: &str) -> String {
+        match self.language() {
+            Language::Hungarian => format!("QR hiba: {}", e),
+            Language::French => format!("Erreur QR : {}", e),
+            Language::German => format!("QR-Fehler: {}", e),
+            Language::Spanish => format!("Error QR: {}", e),
+            _ => format!("QR error: {}", e),
+        }
+    }
+
+    fn p2p_fmt_scan_error(&self, e: &str) -> String {
+        match self.language() {
+            Language::Hungarian => format!("QR beolvasási hiba: {}", e),
+            Language::French => format!("Erreur de scan QR : {}", e),
+            Language::German => format!("QR-Scan-Fehler: {}", e),
+            Language::Spanish => format!("Error al escanear QR: {}", e),
+            _ => format!("QR scan error: {}", e),
+        }
+    }
+
+    fn p2p_msg_qr_cancelled(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "QR beolvasás megszakítva.",
+            Language::French => "Scan QR annulé.",
+            Language::German => "QR-Scan abgebrochen.",
+            Language::Spanish => "Escaneo QR cancelado.",
+            _ => "QR scan cancelled.",
+        }
+    }
+
+    fn p2p_msg_qr_offer_shown(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Ajánlat QR kész — olvasd be a válasz QR-t a kapcsolódáshoz.",
+            Language::French => "QR d'offre prêt — scannez le QR de réponse pour connecter.",
+            Language::German => "Angebots-QR bereit — Antwort-QR zum Verbinden scannen.",
+            Language::Spanish => "QR de oferta listo — escanea el QR de respuesta para conectar.",
+            _ => "Offer QR ready — scan peer's Answer QR to connect.",
+        }
+    }
+
+    fn p2p_msg_qr_answer_shown(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Válasz QR kész — várakozás a beolvasásra...",
+            Language::French => "QR de réponse prêt — en attente du scan...",
+            Language::German => "Antwort-QR bereit — warte auf Scan...",
+            Language::Spanish => "QR de respuesta listo — esperando escaneo...",
+            _ => "Answer QR ready — waiting for peer to scan...",
+        }
+    }
+
+    fn p2p_msg_gundb_exporting(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "GunDB gráf exportálása...",
+            Language::French => "Exportation du graphe GunDB...",
+            Language::German => "GunDB-Graph wird exportiert...",
+            Language::Spanish => "Exportando grafo GunDB...",
+            _ => "Exporting GunDB graph...",
+        }
+    }
+
+    fn p2p_fmt_gundb_tx_stats(&self, total: usize) -> String {
+        match self.language() {
+            Language::Hungarian => format!("{} GunDB csomópont elküldve", total),
+            Language::French => format!("{} nœuds GunDB envoyés", total),
+            Language::German => format!("{} GunDB-Knoten gesendet", total),
+            Language::Spanish => format!("{} nodos GunDB enviados", total),
+            _ => format!("{} GunDB nodes sent", total),
+        }
+    }
+
+    fn p2p_fmt_gundb_rx_stats(&self, imported: usize) -> String {
+        match self.language() {
+            Language::Hungarian => format!("{} GunDB csomópont összefésülve", imported),
+            Language::French => format!("{} nœuds GunDB fusionnés", imported),
+            Language::German => format!("{} GunDB-Knoten zusammengeführt", imported),
+            Language::Spanish => format!("{} nodos GunDB fusionados", imported),
+            _ => format!("{} GunDB nodes merged", imported),
+        }
+    }
+
+    fn p2p_fmt_gundb_sent_waiting_ack(&self, total: usize) -> String {
+        match self.language() {
+            Language::Hungarian => format!("{} GunDB csomópont elküldve — várakozás nyugtára...", total),
+            Language::French => format!("{} nœuds GunDB envoyés — en attente d'accusé...", total),
+            Language::German => format!("{} GunDB-Knoten gesendet — warte auf Bestätigung...", total),
+            Language::Spanish => format!("{} nodos GunDB enviados — esperando confirmación...", total),
+            _ => format!("Sent {} GunDB nodes — waiting for ack...", total),
+        }
+    }
+
+    fn p2p_fmt_gundb_importing(&self, count: usize) -> String {
+        match self.language() {
+            Language::Hungarian => format!("GunDB csomópontok importálása ({} összefésülve)...", count),
+            Language::French => format!("Importation des nœuds GunDB ({} fusionnés)...", count),
+            Language::German => format!("GunDB-Knoten werden importiert ({} zusammengeführt)...", count),
+            Language::Spanish => format!("Importando nodos GunDB ({} fusionados)...", count),
+            _ => format!("Importing GunDB nodes ({} merged)...", count),
+        }
+    }
+
+    fn p2p_fmt_gundb_sync_done(&self, imported: usize, total: usize) -> String {
+        match self.language() {
+            Language::Hungarian => format!("GunDB szinkron kész: {} / {} csomópont összefésülve.", imported, total),
+            Language::French => format!("Synchro GunDB terminée : {} sur {} nœuds fusionnés.", imported, total),
+            Language::German => format!("GunDB-Sync fertig: {} von {} Knoten zusammengeführt.", imported, total),
+            Language::Spanish => format!("Sincro GunDB completada: {} de {} nodos fusionados.", imported, total),
+            _ => format!("GunDB sync done: {} of {} nodes merged.", imported, total),
+        }
+    }
+
+    fn p2p_fmt_gundb_ack_received(&self, imported: usize, total: usize) -> String {
+        match self.language() {
+            Language::Hungarian => format!("GunDB nyugta fogadva ({} összefésülve) — {} csomópont elküldve.", imported, total),
+            Language::French => format!("Accusé GunDB reçu ({} fusionnés) — {} nœuds envoyés.", imported, total),
+            Language::German => format!("GunDB-Bestätigung erhalten ({} zusammengeführt) — {} Knoten gesendet.", imported, total),
+            Language::Spanish => format!("Confirmación GunDB recibida ({} fusionados) — {} nodos enviados.", imported, total),
+            _ => format!("GunDB ack received ({} merged) — {} nodes sent.", imported, total),
+        }
+    }
+
+    fn p2p_msg_gundb_waiting_peer(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Kapcsolódva — GunDB gráfok cseréje...",
+            Language::French => "Connecté — échange des graphes GunDB...",
+            Language::German => "Verbunden — GunDB-Graphen werden ausgetauscht...",
+            Language::Spanish => "Conectado — intercambiando grafos GunDB...",
+            _ => "Connected — exchanging GunDB graphs...",
+        }
+    }
+
+    fn p2p_msg_gundb_answer_accepted(&self) -> &'static str {
+        match self.language() {
+            Language::Hungarian => "Válasz elfogadva — GunDB szinkronizálása...",
+            Language::French => "Réponse acceptée — synchronisation GunDB...",
+            Language::German => "Antwort akzeptiert — GunDB wird synchronisiert...",
+            Language::Spanish => "Respuesta aceptada — sincronizando GunDB...",
+            _ => "Answer accepted — syncing GunDB...",
+        }
+    }
+
     fn p2p_fmt_clear_failed(&self, e: &str) -> String {
         match self.language() {
             Language::Hungarian => format!("Törlés sikertelen: {}", e),
@@ -470,6 +720,23 @@ mod tests {
             P2pI18n::btn_p2p_send_data,
             P2pI18n::btn_p2p_clear_clipboard,
             P2pI18n::btn_p2p_cancel,
+            P2pI18n::p2p_lbl_sync_mode,
+            P2pI18n::p2p_mode_log_sync,
+            P2pI18n::p2p_mode_gundb_sync,
+            P2pI18n::p2p_chk_use_qr,
+            P2pI18n::btn_p2p_qr_handshake,
+            P2pI18n::p2p_qr_modal_title,
+            P2pI18n::p2p_qr_offer_ready,
+            P2pI18n::p2p_qr_answer_ready,
+            P2pI18n::btn_p2p_qr_create_offer,
+            P2pI18n::btn_p2p_qr_scan_offer,
+            P2pI18n::btn_p2p_qr_scan_answer,
+            P2pI18n::p2p_msg_qr_cancelled,
+            P2pI18n::p2p_msg_qr_offer_shown,
+            P2pI18n::p2p_msg_qr_answer_shown,
+            P2pI18n::p2p_msg_gundb_exporting,
+            P2pI18n::p2p_msg_gundb_waiting_peer,
+            P2pI18n::p2p_msg_gundb_answer_accepted,
         ] {
             let vals: Vec<&str> = ALL_LANGS.iter().map(|&l| check(&TestI18n(l))).collect();
             for v in &vals {
@@ -491,6 +758,10 @@ mod tests {
             let rx = i18n.p2p_fmt_rx_stats(7, "admin");
             assert!(tx.contains("12") && tx.contains("gun-connect"));
             assert!(rx.contains("7") && rx.contains("admin"));
+            let g_tx = i18n.p2p_fmt_gundb_tx_stats(9);
+            let g_rx = i18n.p2p_fmt_gundb_rx_stats(4);
+            assert!(g_tx.contains("9") && g_tx.contains("GunDB"));
+            assert!(g_rx.contains("4") && g_rx.contains("GunDB"));
         }
     }
 }
