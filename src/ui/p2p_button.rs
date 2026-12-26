@@ -28,6 +28,8 @@ const SIGNAL_PREFIX: &str = "ZSOZSO_RTC:";
 const COMPRESSED_SIGNAL_PREFIX: &str = "ZSOZSO_RTCZ:";
 pub const COMPACT_SIGNAL_PREFIX: &str = "Z1:";
 const MAX_DECOMPRESSED_SIGNAL_BYTES: usize = 64 * 1024;
+const MAX_DECOMPRESSED_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_COMPRESSED_B64_BYTES: usize = 16 * 1024 * 1024;
 const MAX_Z1_BYTES: usize = 16 * 1024;
 const Z1_VERSION: u8 = 1;
 const Z1_DEFAULT_MID: &str = "0";
@@ -274,7 +276,8 @@ struct ExportedLogs {
 struct LogBatchMsg<'a> {
     kind: &'static str,
     app: &'a str,
-    entries: &'a [LogEntry],
+    seq: usize,
+    data: &'a str,
 }
 
 #[derive(Serialize)]
@@ -282,6 +285,7 @@ struct LogDoneMsg<'a> {
     kind: &'static str,
     app: &'a str,
     total: usize,
+    chunks: usize,
     probe: &'a str,
 }
 
@@ -305,13 +309,15 @@ struct ExportedGunGraph {
 #[derive(Serialize)]
 struct GunDbBatchMsg<'a> {
     kind: &'static str,
-    nodes: &'a [(String, Value)],
+    seq: usize,
+    data: &'a str,
 }
 
 #[derive(Serialize)]
 struct GunDbDoneMsg {
     kind: &'static str,
     total: usize,
+    chunks: usize,
 }
 
 #[derive(Serialize)]
@@ -327,12 +333,14 @@ enum SyncMessage {
     #[serde(rename = "log_batch")]
     LogBatch {
         app: String,
-        entries: Vec<LogEntry>,
+        seq: usize,
+        data: String,
     },
     #[serde(rename = "log_done")]
     LogDone {
         app: String,
         total: usize,
+        chunks: usize,
         #[serde(default)]
         probe: String,
     },
@@ -348,11 +356,13 @@ enum SyncMessage {
     },
     #[serde(rename = "gundb_batch")]
     GunDbBatch {
-        nodes: Vec<(String, Value)>,
+        seq: usize,
+        data: String,
     },
     #[serde(rename = "gundb_done")]
     GunDbDone {
         total: usize,
+        chunks: usize,
     },
     #[serde(rename = "gundb_ack")]
     GunDbAck {
@@ -1316,169 +1326,104 @@ fn format_js_error(err: JsValue) -> String {
     format!("{:?}", err)
 }
 
-fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
+fn compress_and_encode_b64(json: &str) -> Result<String, String> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(json.as_bytes())
+        .map_err(|e| format!("deflate write error: {}", e))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("deflate finish error: {}", e))?;
+    let b64 = URL_SAFE_NO_PAD.encode(&compressed);
+    if b64.len() > MAX_COMPRESSED_B64_BYTES {
+        return Err(format!(
+            "compressed payload exceeds {}B limit ({}B)",
+            MAX_COMPRESSED_B64_BYTES,
+            b64.len()
+        ));
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    Ok(b64)
 }
 
-fn truncate_log_entry_to_fit(app: &str, entry: &LogEntry, max_bytes: usize) -> (LogEntry, String) {
-    let single = LogBatchMsg {
-        kind: "log_batch",
-        app,
-        entries: std::slice::from_ref(entry),
-    };
-    if let Ok(json) = serde_json::to_string(&single) {
-        if json.len() <= max_bytes {
-            return (entry.clone(), json);
-        }
+fn decode_and_decompress_b64(b64: &str, max_bytes: usize) -> Result<String, String> {
+    let compressed = URL_SAFE_NO_PAD
+        .decode(b64.as_bytes())
+        .map_err(|e| format!("invalid base64url batch payload: {}", e))?;
+    let decoder = DeflateDecoder::new(compressed.as_slice());
+    let mut limited = decoder.take((max_bytes + 1) as u64);
+    let mut inflated = Vec::new();
+    limited
+        .read_to_end(&mut inflated)
+        .map_err(|e| format!("invalid deflate batch payload: {}", e))?;
+    if inflated.len() > max_bytes {
+        return Err(format!(
+            "decompressed batch payload exceeds {}B limit",
+            max_bytes
+        ));
     }
-
-    let orig_len = entry.line.len();
-    let mut low = 0usize;
-    let mut high = orig_len;
-    let mut best: Option<(LogEntry, String)> = None;
-
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let prefix = truncate_utf8_to_bytes(&entry.line, mid);
-        let dropped = orig_len.saturating_sub(prefix.len());
-        let candidate_line = format!("{}... [truncated {}B]", prefix, dropped);
-        let mut candidate = entry.clone();
-        candidate.line = candidate_line;
-        let batch = LogBatchMsg {
-            kind: "log_batch",
-            app,
-            entries: std::slice::from_ref(&candidate),
-        };
-        if let Ok(json) = serde_json::to_string(&batch) {
-            if json.len() <= max_bytes {
-                best = Some((candidate, json));
-                low = mid + 1;
-                continue;
-            }
-        }
-        if mid == 0 {
-            break;
-        }
-        high = mid - 1;
-    }
-
-    if let Some(found) = best {
-        return found;
-    }
-
-    let mut fallback = entry.clone();
-    fallback.line = format!("... [truncated {}B]", orig_len);
-    let batch = LogBatchMsg {
-        kind: "log_batch",
-        app,
-        entries: std::slice::from_ref(&fallback),
-    };
-    let json = serde_json::to_string(&batch).unwrap_or_default();
-    (fallback, json)
+    String::from_utf8(inflated)
+        .map_err(|e| format!("decompressed batch payload is not valid UTF-8: {}", e))
 }
 
-fn chunk_log_batches(
-    app: &str,
-    entries: &[LogEntry],
+fn chunk_b64_payload<F>(b64: &str, max_bytes: usize, mut make_msg: F) -> Result<Vec<String>, String>
+where
+    F: FnMut(usize, &str) -> Result<String, String>,
+{
+    if b64.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut seq = 0usize;
+    while offset < b64.len() {
+        let overhead = make_msg(seq, "")?.len();
+        if overhead >= max_bytes {
+            return Err("max_chunk_bytes too small for batch envelope".to_string());
+        }
+        let take = (max_bytes - overhead).min(b64.len() - offset);
+        let msg = make_msg(seq, &b64[offset..offset + take])?;
+        if msg.len() > max_bytes {
+            return Err("compressed chunk exceeded max_chunk_bytes".to_string());
+        }
+        out.push(msg);
+        offset += take;
+        seq += 1;
+    }
+    Ok(out)
+}
+
+fn finalize_compressed_batch<T: serde::de::DeserializeOwned>(
+    b64: &str,
+    rx_chunks: usize,
+    expected_chunks: usize,
+    seq_error: bool,
+    expected_total: usize,
     max_bytes: usize,
-) -> Result<(Vec<String>, usize), String> {
-    if entries.is_empty() {
-        return Ok((Vec::new(), 0));
+    label: &str,
+) -> Result<Vec<T>, String> {
+    if seq_error {
+        return Err(format!(
+            "{} burst failed: chunk sequence mismatch or compressed size cap exceeded",
+            label
+        ));
     }
-    let mut batches: Vec<String> = Vec::new();
-    let mut current: Vec<LogEntry> = Vec::new();
-    let mut current_json = String::new();
-    let mut truncated_count = 0usize;
-
-    for entry in entries {
-        current.push(entry.clone());
-        let trial = LogBatchMsg {
-            kind: "log_batch",
-            app,
-            entries: &current,
-        };
-        let trial_json = serde_json::to_string(&trial).map_err(|e| e.to_string())?;
-        if trial_json.len() <= max_bytes {
-            current_json = trial_json;
-            continue;
-        }
-
-        current.pop();
-        if !current.is_empty() {
-            batches.push(std::mem::take(&mut current_json));
-            current.clear();
-        }
-
-        let (fitted_entry, fitted_json) = truncate_log_entry_to_fit(app, entry, max_bytes);
-        if fitted_entry.line != entry.line {
-            truncated_count += 1;
-        }
-        current.push(fitted_entry);
-        current_json = fitted_json;
+    if rx_chunks != expected_chunks {
+        return Err(format!(
+            "incomplete {} burst: received {} of {} chunks",
+            label, rx_chunks, expected_chunks
+        ));
     }
-
-    if !current.is_empty() {
-        batches.push(current_json);
+    if expected_chunks == 0 && expected_total == 0 && b64.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok((batches, truncated_count))
-}
-
-fn chunk_gundb_batches(
-    entries: &[(String, Value)],
-    max_bytes: usize,
-) -> Result<(Vec<String>, usize), String> {
-    if entries.is_empty() {
-        return Ok((Vec::new(), 0));
+    if b64.is_empty() {
+        return Err(format!(
+            "empty {} compressed payload for {} chunks",
+            label, expected_chunks
+        ));
     }
-    let mut batches: Vec<String> = Vec::new();
-    let mut current_start = 0usize;
-    let mut current_json = String::new();
-    let mut oversized_single = 0usize;
-
-    for i in 0..entries.len() {
-        let trial = GunDbBatchMsg {
-            kind: "gundb_batch",
-            nodes: &entries[current_start..=i],
-        };
-        let trial_json = serde_json::to_string(&trial).map_err(|e| e.to_string())?;
-        if trial_json.len() <= max_bytes {
-            current_json = trial_json;
-            continue;
-        }
-
-        if i > current_start {
-            batches.push(std::mem::take(&mut current_json));
-            current_start = i;
-            let single = GunDbBatchMsg {
-                kind: "gundb_batch",
-                nodes: &entries[i..=i],
-            };
-            let single_json = serde_json::to_string(&single).map_err(|e| e.to_string())?;
-            if single_json.len() > max_bytes {
-                oversized_single += 1;
-                batches.push(single_json);
-                current_start = i + 1;
-            } else {
-                current_json = single_json;
-            }
-        } else {
-            oversized_single += 1;
-            batches.push(trial_json);
-            current_start = i + 1;
-        }
-    }
-
-    if current_start < entries.len() && !current_json.is_empty() {
-        batches.push(current_json);
-    }
-    Ok((batches, oversized_single))
+    let json = decode_and_decompress_b64(b64, max_bytes)?;
+    serde_json::from_str::<Vec<T>>(&json).map_err(|e| format!("{} JSON parse error: {}", label, e))
 }
 
 fn console_call(method: &str, msg: &str) {
@@ -1994,9 +1939,13 @@ pub fn P2pConnectButton(
             let mut last = read_status();
             let mut active_conn_id: u32 = read_conn_id();
             let mut sync_started = false;
-            let mut rx_log_buf: Vec<LogEntry> = Vec::new();
+            let mut rx_log_b64 = String::new();
+            let mut rx_log_chunks: usize = 0;
+            let mut rx_log_seq_err = false;
             let mut rx_app = String::new();
-            let mut rx_gundb_buf: Vec<(String, Value)> = Vec::new();
+            let mut rx_gundb_b64 = String::new();
+            let mut rx_gundb_chunks: usize = 0;
+            let mut rx_gundb_seq_err = false;
 
             status.set(last);
             if let Some(cb) = on_status {
@@ -2023,9 +1972,13 @@ pub fn P2pConnectButton(
                     status.set(next);
                     if next.state == P2pConnectionState::Disconnected {
                         sync_started = false;
-                        rx_log_buf.clear();
+                        rx_log_b64.clear();
+                        rx_log_chunks = 0;
+                        rx_log_seq_err = false;
                         rx_app.clear();
-                        rx_gundb_buf.clear();
+                        rx_gundb_b64.clear();
+                        rx_gundb_chunks = 0;
+                        rx_gundb_seq_err = false;
                         clear_storage_probe();
                         gundb_tx_total.set(0);
                         gundb_rx_imported.set(0);
@@ -2054,7 +2007,9 @@ pub fn P2pConnectButton(
                         gundb_rx_imported.set(0);
                         gundb_tx_acked.set(false);
                         gundb_rx_done.set(false);
-                        rx_gundb_buf.clear();
+                        rx_gundb_b64.clear();
+                        rx_gundb_chunks = 0;
+                        rx_gundb_seq_err = false;
                         status_msg.set(Some(StatusMessage::GunDbExporting));
                         spawn(async move {
                             mark_tx_start();
@@ -2073,7 +2028,9 @@ pub fn P2pConnectButton(
                             }
                             let entries: Vec<(String, Value)> =
                                 exported.graph.into_iter().collect();
-                            let total = if exported.node_count > 0 {
+                            let total = if entries.is_empty() {
+                                0
+                            } else if exported.node_count > 0 {
                                 exported.node_count
                             } else {
                                 entries.len()
@@ -2081,35 +2038,53 @@ pub fn P2pConnectButton(
                             gundb_tx_total.set(total);
 
                             let max_chunk_bytes = get_max_chunk_bytes();
-                            let (chunks, oversized_nodes) =
-                                match chunk_gundb_batches(&entries, max_chunk_bytes) {
-                                    Ok(c) => c,
+                            let (chunks, raw_bytes, b64_bytes) = if entries.is_empty() {
+                                (Vec::new(), 0usize, 0usize)
+                            } else {
+                                let raw_json = match serde_json::to_string(&entries) {
+                                    Ok(s) => s,
                                     Err(e) => {
-                                        status_msg.set(Some(StatusMessage::SerializeError(e)));
+                                        status_msg.set(Some(StatusMessage::SerializeError(e.to_string())));
                                         close_channel(tx_conn_id, "gundb serialize error");
                                         return;
                                     }
                                 };
-                            let total_bytes: usize = chunks.iter().map(|s| s.len()).sum();
+                                let b64 = match compress_and_encode_b64(&raw_json) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::SerializeError(e)));
+                                        close_channel(tx_conn_id, "gundb compress error");
+                                        return;
+                                    }
+                                };
+                                let c = match chunk_b64_payload(&b64, max_chunk_bytes, |seq, data| {
+                                    serde_json::to_string(&GunDbBatchMsg {
+                                        kind: "gundb_batch",
+                                        seq,
+                                        data,
+                                    })
+                                    .map_err(|e| e.to_string())
+                                }) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::SerializeError(e)));
+                                        close_channel(tx_conn_id, "gundb chunk error");
+                                        return;
+                                    }
+                                };
+                                (c, raw_json.len(), b64.len())
+                            };
+                            let chunk_count = chunks.len();
                             console_call(
                                 "log",
                                 &format!(
-                                    "[webrtc] gundb burst: chunks={} maxChunkBytes={} totalBytes={} oversizedNodes={}",
-                                    chunks.len(),
-                                    max_chunk_bytes,
-                                    total_bytes,
-                                    oversized_nodes
+                                    "[webrtc] gundb burst: rawBytes={} b64Bytes={} chunks={} maxChunkBytes={}",
+                                    raw_bytes,
+                                    b64_bytes,
+                                    chunk_count,
+                                    max_chunk_bytes
                                 ),
                             );
-                            if oversized_nodes > 0 {
-                                console_call(
-                                    "error",
-                                    &format!(
-                                        "[webrtc] WARN: {} GunDB node(s) exceed maxChunkBytes={}",
-                                        oversized_nodes, max_chunk_bytes
-                                    ),
-                                );
-                            }
                             for (idx, payload) in chunks.iter().enumerate() {
                                 if read_conn_id() != tx_conn_id {
                                     return;
@@ -2119,7 +2094,7 @@ pub fn P2pConnectButton(
                                     close_channel(tx_conn_id, "gundb send batch error");
                                     return;
                                 }
-                                if idx + 1 < chunks.len() {
+                                if idx + 1 < chunk_count {
                                     gloo_timers::future::TimeoutFuture::new(10).await;
                                 }
                             }
@@ -2130,6 +2105,7 @@ pub fn P2pConnectButton(
                             let done = GunDbDoneMsg {
                                 kind: "gundb_done",
                                 total,
+                                chunks: chunk_count,
                             };
                             let done_res = match serde_json::to_string(&done) {
                                 Ok(s) => send_webrtc_message(&s).await,
@@ -2187,27 +2163,53 @@ pub fn P2pConnectButton(
                             });
 
                             let max_chunk_bytes = get_max_chunk_bytes();
-                            let (chunks, truncated_lines) = match chunk_log_batches(
-                                &exported.app_name,
-                                &exported.entries,
-                                max_chunk_bytes,
-                            ) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    status_msg.set(Some(StatusMessage::SerializeError(e)));
-                                    close_channel(tx_conn_id, "log serialize error");
-                                    return;
-                                }
+                            let (chunks, raw_bytes, b64_bytes) = if exported.entries.is_empty() {
+                                (Vec::new(), 0usize, 0usize)
+                            } else {
+                                let raw_json = match serde_json::to_string(&exported.entries) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::SerializeError(e.to_string())));
+                                        close_channel(tx_conn_id, "log serialize error");
+                                        return;
+                                    }
+                                };
+                                let b64 = match compress_and_encode_b64(&raw_json) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::SerializeError(e)));
+                                        close_channel(tx_conn_id, "log compress error");
+                                        return;
+                                    }
+                                };
+                                let app_name_ref = exported.app_name.as_str();
+                                let c = match chunk_b64_payload(&b64, max_chunk_bytes, |seq, data| {
+                                    serde_json::to_string(&LogBatchMsg {
+                                        kind: "log_batch",
+                                        app: app_name_ref,
+                                        seq,
+                                        data,
+                                    })
+                                    .map_err(|e| e.to_string())
+                                }) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::SerializeError(e)));
+                                        close_channel(tx_conn_id, "log chunk error");
+                                        return;
+                                    }
+                                };
+                                (c, raw_json.len(), b64.len())
                             };
-                            let total_bytes: usize = chunks.iter().map(|s| s.len()).sum();
+                            let chunk_count = chunks.len();
                             console_call(
                                 "log",
                                 &format!(
-                                    "[webrtc] log burst: chunks={} maxChunkBytes={} totalBytes={} truncatedLines={}",
-                                    chunks.len(),
-                                    max_chunk_bytes,
-                                    total_bytes,
-                                    truncated_lines
+                                    "[webrtc] log burst: rawBytes={} b64Bytes={} chunks={} maxChunkBytes={}",
+                                    raw_bytes,
+                                    b64_bytes,
+                                    chunk_count,
+                                    max_chunk_bytes
                                 ),
                             );
                             for (idx, payload) in chunks.iter().enumerate() {
@@ -2219,7 +2221,7 @@ pub fn P2pConnectButton(
                                     close_channel(tx_conn_id, "log send batch error");
                                     return;
                                 }
-                                if idx + 1 < chunks.len() {
+                                if idx + 1 < chunk_count {
                                     gloo_timers::future::TimeoutFuture::new(10).await;
                                 }
                             }
@@ -2233,6 +2235,7 @@ pub fn P2pConnectButton(
                                 kind: "log_done",
                                 app: &exported.app_name,
                                 total,
+                                chunks: chunk_count,
                                 probe: &probe,
                             };
                             let done_res = match serde_json::to_string(&done) {
@@ -2259,7 +2262,9 @@ pub fn P2pConnectButton(
                             }
                         });
                     } else if next.role == P2pRole::Initiator {
-                        rx_log_buf.clear();
+                        rx_log_b64.clear();
+                        rx_log_chunks = 0;
+                        rx_log_seq_err = false;
                         rx_app.clear();
                         status_msg.set(Some(StatusMessage::WaitingPeerLogs));
                     }
@@ -2278,36 +2283,67 @@ pub fn P2pConnectButton(
                         };
 
                         match parsed {
-                            SyncMessage::LogBatch { app, entries } => {
+                            SyncMessage::LogBatch { app, seq, data } => {
                                 if !app.is_empty() {
                                     rx_app = app;
                                 }
-                                rx_log_buf.extend(entries);
-                                status_msg.set(Some(StatusMessage::Importing {
-                                    app: rx_app.clone(),
-                                    count: rx_log_buf.len(),
-                                }));
-                            }
-                            SyncMessage::LogDone { app, total, probe } => {
-                                let source_app = if !app.is_empty() { app } else { rx_app.clone() };
-                                let received = rx_log_buf.len();
-                                let shared_storage = !probe.is_empty() && check_storage_probe(&probe);
-                                let (imported, ok) = if received != total {
-                                    status_msg.set(Some(StatusMessage::ImportError(format!(
-                                        "incomplete log burst: received {} of {}",
-                                        received, total
-                                    ))));
-                                    (0, false)
+                                if seq != rx_log_chunks
+                                    || rx_log_b64.len().saturating_add(data.len()) > MAX_COMPRESSED_B64_BYTES
+                                {
+                                    rx_log_seq_err = true;
                                 } else {
-                                    match import_logs(bridge_name.as_deref(), &rx_log_buf).await {
-                                        Ok(added) => (added, true),
-                                        Err(e) => {
-                                            status_msg.set(Some(StatusMessage::ImportError(e)));
-                                            (0, false)
+                                    rx_log_b64.push_str(&data);
+                                    rx_log_chunks += 1;
+                                    status_msg.set(Some(StatusMessage::Importing {
+                                        app: rx_app.clone(),
+                                        count: rx_log_chunks,
+                                    }));
+                                }
+                            }
+                            SyncMessage::LogDone {
+                                app,
+                                total,
+                                chunks,
+                                probe,
+                            } => {
+                                let source_app = if !app.is_empty() { app } else { rx_app.clone() };
+                                let shared_storage = !probe.is_empty() && check_storage_probe(&probe);
+                                let parsed_entries = finalize_compressed_batch::<LogEntry>(
+                                    &rx_log_b64,
+                                    rx_log_chunks,
+                                    chunks,
+                                    rx_log_seq_err,
+                                    total,
+                                    MAX_DECOMPRESSED_BATCH_BYTES,
+                                    "log",
+                                );
+                                rx_log_b64.clear();
+                                rx_log_chunks = 0;
+                                rx_log_seq_err = false;
+                                let (received, imported, ok) = match parsed_entries {
+                                    Err(e) => {
+                                        status_msg.set(Some(StatusMessage::ImportError(e)));
+                                        (0, 0, false)
+                                    }
+                                    Ok(entries) => {
+                                        let recv = entries.len();
+                                        if recv != total {
+                                            status_msg.set(Some(StatusMessage::ImportError(format!(
+                                                "incomplete log burst: received {} of {}",
+                                                recv, total
+                                            ))));
+                                            (recv, 0, false)
+                                        } else {
+                                            match import_logs(bridge_name.as_deref(), &entries).await {
+                                                Ok(added) => (recv, added, true),
+                                                Err(e) => {
+                                                    status_msg.set(Some(StatusMessage::ImportError(e)));
+                                                    (recv, 0, false)
+                                                }
+                                            }
                                         }
                                     }
                                 };
-                                rx_log_buf.clear();
                                 let ack = LogAckMsg {
                                     kind: "log_ack",
                                     imported,
@@ -2373,21 +2409,45 @@ pub fn P2pConnectButton(
                                 }));
                                 close_channel(msg_conn_id, "log ack received");
                             }
-                            SyncMessage::GunDbBatch { nodes } => {
-                                rx_gundb_buf.extend(nodes);
-                                status_msg.set(Some(StatusMessage::GunDbImporting {
-                                    count: rx_gundb_buf.len(),
-                                }));
+                            SyncMessage::GunDbBatch { seq, data } => {
+                                if seq != rx_gundb_chunks
+                                    || rx_gundb_b64.len().saturating_add(data.len()) > MAX_COMPRESSED_B64_BYTES
+                                {
+                                    rx_gundb_seq_err = true;
+                                } else {
+                                    rx_gundb_b64.push_str(&data);
+                                    rx_gundb_chunks += 1;
+                                    status_msg.set(Some(StatusMessage::GunDbImporting {
+                                        count: rx_gundb_chunks,
+                                    }));
+                                }
                             }
-                            SyncMessage::GunDbDone { total } => {
-                                let (imported, ok) = match import_gun_graph(&rx_gundb_buf).await {
-                                    Ok(merged) => (merged, true),
+                            SyncMessage::GunDbDone { total, chunks } => {
+                                let parsed_nodes = finalize_compressed_batch::<(String, Value)>(
+                                    &rx_gundb_b64,
+                                    rx_gundb_chunks,
+                                    chunks,
+                                    rx_gundb_seq_err,
+                                    total,
+                                    MAX_DECOMPRESSED_BATCH_BYTES,
+                                    "gundb",
+                                );
+                                rx_gundb_b64.clear();
+                                rx_gundb_chunks = 0;
+                                rx_gundb_seq_err = false;
+                                let (imported, ok) = match parsed_nodes {
                                     Err(e) => {
                                         status_msg.set(Some(StatusMessage::ImportError(e)));
                                         (0, false)
                                     }
+                                    Ok(nodes) => match import_gun_graph(&nodes).await {
+                                        Ok(merged) => (merged, true),
+                                        Err(e) => {
+                                            status_msg.set(Some(StatusMessage::ImportError(e)));
+                                            (0, false)
+                                        }
+                                    },
                                 };
-                                rx_gundb_buf.clear();
                                 gundb_rx_imported.set(imported);
                                 let ack = GunDbAckMsg {
                                     kind: "gundb_ack",
@@ -3231,25 +3291,24 @@ mod tests {
     #[test]
     fn gundb_sync_messages_roundtrip_serde() {
         let batch_json = serde_json::to_string(&SyncMessage::GunDbBatch {
-            nodes: vec![(
-                "users/alice".to_string(),
-                serde_json::json!({ "_": { "#": "users/alice", ">": { "name": 1 } }, "name": "Alice" }),
-            )],
+            seq: 0,
+            data: "abc123_-XYZ".to_string(),
         })
         .unwrap();
         let parsed: SyncMessage = serde_json::from_str(&batch_json).unwrap();
         match parsed {
-            SyncMessage::GunDbBatch { nodes } => {
-                assert_eq!(nodes.len(), 1);
-                assert_eq!(nodes[0].0, "users/alice");
+            SyncMessage::GunDbBatch { seq, data } => {
+                assert_eq!(seq, 0);
+                assert_eq!(data, "abc123_-XYZ");
             }
             _ => panic!("expected GunDbBatch"),
         }
 
-        let done_json = serde_json::to_string(&SyncMessage::GunDbDone { total: 5 }).unwrap();
+        let done_json =
+            serde_json::to_string(&SyncMessage::GunDbDone { total: 5, chunks: 2 }).unwrap();
         assert!(matches!(
             serde_json::from_str::<SyncMessage>(&done_json).unwrap(),
-            SyncMessage::GunDbDone { total: 5 }
+            SyncMessage::GunDbDone { total: 5, chunks: 2 }
         ));
 
         let ack_json = serde_json::to_string(&SyncMessage::GunDbAck { imported: 3, ok: true }).unwrap();
@@ -3258,7 +3317,7 @@ mod tests {
             SyncMessage::GunDbAck { imported: 3, ok: true }
         ));
 
-        // Backward compat: omitted `ok` defaults to true.
+        // Backward compat on ack messages: omitted `ok` defaults to true.
         let legacy_gundb_ack = r#"{"kind":"gundb_ack","imported":2}"#;
         assert!(matches!(
             serde_json::from_str::<SyncMessage>(legacy_gundb_ack).unwrap(),
@@ -3274,10 +3333,10 @@ mod tests {
             serde_json::from_str::<SyncMessage>(failed_log_ack).unwrap(),
             SyncMessage::LogAck { imported: 0, received: Some(10), ok: false, shared_storage: false }
         ));
-        let legacy_log_done = r#"{"kind":"log_done","app":"gun-connect","total":7}"#;
+        let log_done_no_probe = r#"{"kind":"log_done","app":"gun-connect","total":7,"chunks":1}"#;
         assert!(matches!(
-            serde_json::from_str::<SyncMessage>(legacy_log_done).unwrap(),
-            SyncMessage::LogDone { ref app, total: 7, ref probe } if app == "gun-connect" && probe.is_empty()
+            serde_json::from_str::<SyncMessage>(log_done_no_probe).unwrap(),
+            SyncMessage::LogDone { ref app, total: 7, chunks: 1, ref probe } if app == "gun-connect" && probe.is_empty()
         ));
         let full_log_ack = r#"{"kind":"log_ack","imported":0,"received":10,"ok":true,"shared_storage":true}"#;
         assert!(matches!(
@@ -3303,8 +3362,8 @@ mod tests {
     }
 
     #[test]
-    fn byte_budget_log_chunking_bounds_frames_and_truncates_oversized_utf8_line() {
-        let entries: Vec<LogEntry> = (0..10)
+    fn compressed_log_batch_roundtrip_and_oversized_entry_preserved_intact() {
+        let mut entries: Vec<LogEntry> = (0..40)
             .map(|i| LogEntry {
                 id: Some(serde_json::json!(i)),
                 app: "gun-connect".to_string(),
@@ -3313,45 +3372,64 @@ mod tests {
                 time: 1_700_000_000_000.0 + i as f64,
             })
             .collect();
-        let max_bytes = 1200;
-        let (chunks, truncated) = chunk_log_batches("gun-connect", &entries, max_bytes).unwrap();
-        assert_eq!(truncated, 0);
-        assert!(chunks.len() > 1);
-        let mut total_decoded = 0usize;
-        for c in &chunks {
-            assert!(c.len() <= max_bytes, "chunk exceeded {}B: {}B", max_bytes, c.len());
-            let msg: SyncMessage = serde_json::from_str(c).unwrap();
-            match msg {
-                SyncMessage::LogBatch { entries, .. } => total_decoded += entries.len(),
-                _ => panic!("expected LogBatch"),
-            }
-        }
-        assert_eq!(total_decoded, entries.len());
-
-        // Single oversized entry with multi-byte UTF-8 chars right across the cut boundary.
-        let giant = vec![LogEntry {
+        let giant_line = "é".repeat(25_000);
+        entries.push(LogEntry {
             id: Some(serde_json::json!(99)),
             app: "gun-connect".to_string(),
             level: "ERR".to_string(),
-            line: "é".repeat(25_000),
+            line: giant_line.clone(),
             time: 1_700_000_000_099.0,
-        }];
-        let (g_chunks, g_truncated) = chunk_log_batches("gun-connect", &giant, DEFAULT_MAX_CHUNK_BYTES).unwrap();
-        assert_eq!(g_chunks.len(), 1);
-        assert_eq!(g_truncated, 1);
-        assert!(g_chunks[0].len() <= DEFAULT_MAX_CHUNK_BYTES);
-        let parsed: SyncMessage = serde_json::from_str(&g_chunks[0]).unwrap();
-        match parsed {
-            SyncMessage::LogBatch { entries, .. } => {
-                assert_eq!(entries.len(), 1);
-                assert!(entries[0].line.contains("... [truncated "));
+        });
+
+        let raw_json = serde_json::to_string(&entries).unwrap();
+        let b64 = compress_and_encode_b64(&raw_json).unwrap();
+        assert!(b64.len() < raw_json.len(), "expected compressed b64 ({}) < raw ({})", b64.len(), raw_json.len());
+
+        let max_bytes = 256;
+        let chunks = chunk_b64_payload(&b64, max_bytes, |seq, data| {
+            serde_json::to_string(&LogBatchMsg {
+                kind: "log_batch",
+                app: "gun-connect",
+                seq,
+                data,
+            })
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(chunks.len() > 1);
+
+        let mut rx_b64 = String::new();
+        let mut rx_chunks = 0usize;
+        for c in &chunks {
+            assert!(c.len() <= max_bytes, "chunk exceeded {}B: {}B", max_bytes, c.len());
+            match serde_json::from_str::<SyncMessage>(c).unwrap() {
+                SyncMessage::LogBatch { app, seq, data } => {
+                    assert_eq!(app, "gun-connect");
+                    assert_eq!(seq, rx_chunks);
+                    rx_b64.push_str(&data);
+                    rx_chunks += 1;
+                }
+                _ => panic!("expected LogBatch"),
             }
-            _ => panic!("expected LogBatch"),
         }
+
+        let decoded: Vec<LogEntry> = finalize_compressed_batch(
+            &rx_b64,
+            rx_chunks,
+            chunks.len(),
+            false,
+            entries.len(),
+            MAX_DECOMPRESSED_BATCH_BYTES,
+            "log",
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), entries.len());
+        assert_eq!(decoded.last().unwrap().line, giant_line);
+        assert_eq!(decoded[0].line, entries[0].line);
     }
 
     #[test]
-    fn byte_budget_gundb_chunking_splits_batches_and_isolates_oversized_node() {
+    fn compressed_gundb_batch_roundtrip_and_oversized_node_intact() {
         let mut entries: Vec<(String, Value)> = (0..10)
             .map(|i| {
                 (
@@ -3360,28 +3438,107 @@ mod tests {
                 )
             })
             .collect();
+        // High-entropy payload ensures multi-chunk splitting even after deflate-raw.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let big_blob: String = (0..1_200)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+                    [(x & 63) as usize] as char
+            })
+            .collect();
         entries.push((
             "node/big".to_string(),
-            serde_json::json!({ "blob": "b".repeat(2000) }),
+            serde_json::json!({ "blob": big_blob }),
         ));
-        let max_bytes = 900;
-        let (chunks, oversized) = chunk_gundb_batches(&entries, max_bytes).unwrap();
-        assert_eq!(oversized, 1);
-        assert!(chunks.len() > 2);
-        let mut decoded_count = 0usize;
+
+        let raw_json = serde_json::to_string(&entries).unwrap();
+        let b64 = compress_and_encode_b64(&raw_json).unwrap();
+        let max_bytes = 300;
+        let chunks = chunk_b64_payload(&b64, max_bytes, |seq, data| {
+            serde_json::to_string(&GunDbBatchMsg {
+                kind: "gundb_batch",
+                seq,
+                data,
+            })
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(chunks.len() > 1);
+
+        let mut rx_b64 = String::new();
+        let mut rx_chunks = 0usize;
         for c in &chunks {
-            let msg: SyncMessage = serde_json::from_str(c).unwrap();
-            match msg {
-                SyncMessage::GunDbBatch { nodes } => {
-                    decoded_count += nodes.len();
-                    if nodes.len() > 1 {
-                        assert!(c.len() <= max_bytes);
-                    }
+            assert!(c.len() <= max_bytes, "chunk exceeded {}B: {}B", max_bytes, c.len());
+            match serde_json::from_str::<SyncMessage>(c).unwrap() {
+                SyncMessage::GunDbBatch { seq, data } => {
+                    assert_eq!(seq, rx_chunks);
+                    rx_b64.push_str(&data);
+                    rx_chunks += 1;
                 }
                 _ => panic!("expected GunDbBatch"),
             }
         }
-        assert_eq!(decoded_count, entries.len());
+
+        let decoded: Vec<(String, Value)> = finalize_compressed_batch(
+            &rx_b64,
+            rx_chunks,
+            chunks.len(),
+            false,
+            entries.len(),
+            MAX_DECOMPRESSED_BATCH_BYTES,
+            "gundb",
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), entries.len());
+        assert_eq!(decoded.last().unwrap().0, "node/big");
+        assert_eq!(decoded.last().unwrap().1["blob"].as_str().unwrap(), big_blob);
+    }
+
+    #[test]
+    fn compressed_batch_handles_empty_mismatches_corrupt_and_size_cap() {
+        // Empty burst (total=0, chunks=0) skips decompression
+        let empty_chunks = chunk_b64_payload("", 1024, |seq, data| {
+            serde_json::to_string(&GunDbBatchMsg { kind: "gundb_batch", seq, data })
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(empty_chunks.is_empty());
+        let empty_decoded: Vec<LogEntry> =
+            finalize_compressed_batch("", 0, 0, false, 0, MAX_DECOMPRESSED_BATCH_BYTES, "log")
+                .unwrap();
+        assert!(empty_decoded.is_empty());
+
+        // Sequence mismatch / cap flag
+        assert!(
+            finalize_compressed_batch::<LogEntry>("abc", 1, 1, true, 1, MAX_DECOMPRESSED_BATCH_BYTES, "log")
+                .err()
+                .unwrap()
+                .contains("sequence mismatch")
+        );
+        // Chunk count mismatch
+        assert!(
+            finalize_compressed_batch::<LogEntry>("abc", 1, 2, false, 1, MAX_DECOMPRESSED_BATCH_BYTES, "log")
+                .err()
+                .unwrap()
+                .contains("received 1 of 2 chunks")
+        );
+        // Corrupt base64url / corrupt deflate
+        assert!(decode_and_decompress_b64("!!!not-b64!!!", MAX_DECOMPRESSED_BATCH_BYTES).is_err());
+        let bad_deflate = URL_SAFE_NO_PAD.encode(b"not a deflate stream");
+        assert!(decode_and_decompress_b64(&bad_deflate, MAX_DECOMPRESSED_BATCH_BYTES).is_err());
+
+        // Max decompressed size cap enforcement
+        let big = "Z".repeat(2048);
+        let big_b64 = compress_and_encode_b64(&big).unwrap();
+        assert!(
+            decode_and_decompress_b64(&big_b64, 1024)
+                .unwrap_err()
+                .contains("exceeds 1024B limit")
+        );
+        assert_eq!(decode_and_decompress_b64(&big_b64, 2048).unwrap(), big);
     }
 
     #[test]
