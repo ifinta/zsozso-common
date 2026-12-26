@@ -9,6 +9,7 @@
 //! `window.__qr_scanner_bridge.scan()`.
 
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dioxus::prelude::*;
@@ -25,7 +26,15 @@ use crate::ui_i18n::{I18nLanguage, P2pI18n};
 
 const SIGNAL_PREFIX: &str = "ZSOZSO_RTC:";
 const COMPRESSED_SIGNAL_PREFIX: &str = "ZSOZSO_RTCZ:";
+pub const COMPACT_SIGNAL_PREFIX: &str = "Z1:";
 const MAX_DECOMPRESSED_SIGNAL_BYTES: usize = 64 * 1024;
+const MAX_Z1_BYTES: usize = 16 * 1024;
+const Z1_VERSION: u8 = 1;
+const Z1_DEFAULT_MID: &str = "0";
+const Z1_DEFAULT_SESSION_ID: &str = "0";
+const Z1_DEFAULT_M_PORT: u16 = 9;
+const Z1_DEFAULT_SCTP_PORT: u16 = 5000;
+const Z1_DEFAULT_MAX_MSG_SIZE: u32 = 262_144;
 const DEFAULT_MAX_CHUNK_BYTES: usize = 16 * 1024;
 const MIN_MAX_CHUNK_BYTES: usize = 1024;
 const KNOWN_LOG_BRIDGES: [&str; 3] = ["__admin_log", "__gun_connect_log", "__proof_of_zsozso_log"];
@@ -360,8 +369,834 @@ struct PendingTx {
     sent_ids: Vec<Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Z1Addr {
+    Ipv4([u8; 4]),
+    Ipv6([u8; 16]),
+    MdnsUuid([u8; 16]),
+    Host(Vec<u8>),
+}
+
+impl Z1Addr {
+    #[allow(dead_code)]
+    fn kind(&self) -> u8 {
+        match self {
+            Z1Addr::Ipv4(_) => 0,
+            Z1Addr::Ipv6(_) => 1,
+            Z1Addr::MdnsUuid(_) => 2,
+            Z1Addr::Host(_) => 3,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn write_to(&self, out: &mut Vec<u8>) {
+        match self {
+            Z1Addr::Ipv4(b) => out.extend_from_slice(b),
+            Z1Addr::Ipv6(b) | Z1Addr::MdnsUuid(b) => out.extend_from_slice(b),
+            Z1Addr::Host(b) => {
+                out.push(b.len() as u8);
+                out.extend_from_slice(b);
+            }
+        }
+    }
+
+    fn format(&self) -> String {
+        match self {
+            Z1Addr::Ipv4(b) => Ipv4Addr::from(*b).to_string(),
+            Z1Addr::Ipv6(b) => Ipv6Addr::from(*b).to_string(),
+            Z1Addr::MdnsUuid(b) => format!("{}.local", format_uuid_bytes(b)),
+            Z1Addr::Host(b) => String::from_utf8(b.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct Z1Candidate {
+    foundation: String,
+    is_tcp: bool,
+    priority: u32,
+    addr: Z1Addr,
+    port: u16,
+    typ_code: u8,
+    tcp_type_code: u8,
+    related: Option<(Z1Addr, u16)>,
+}
+
+fn is_ice_char_str(s: &str, min_len: usize, max_len: usize) -> bool {
+    let len = s.len();
+    len >= min_len
+        && len <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+#[allow(dead_code)]
+fn is_compact_ascii(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+#[allow(dead_code)]
+fn parse_uuid_bytes(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 36 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    let mut hex = [0u8; 32];
+    let mut hi = 0usize;
+    for (i, &ch) in b.iter().enumerate() {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+        hex[hi] = ch;
+        hi += 1;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let pair = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).ok()?;
+        out[i] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn format_uuid_bytes(b: &[u8; 16]) -> String {
+    let mut hex = String::with_capacity(32);
+    for byte in b {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", byte);
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+#[allow(dead_code)]
+fn parse_z1_addr(s: &str) -> Option<Z1Addr> {
+    if s.is_empty() || s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if let Ok(v4) = s.parse::<Ipv4Addr>() {
+        return Some(Z1Addr::Ipv4(v4.octets()));
+    }
+    if s.contains(':') {
+        if s.contains('%') || s.contains('.') {
+            return None;
+        }
+        let v6 = s.parse::<Ipv6Addr>().ok()?;
+        return Some(Z1Addr::Ipv6(v6.octets()));
+    }
+    if s.len() == 42 && s[36..].eq_ignore_ascii_case(".local") {
+        if let Some(uuid) = parse_uuid_bytes(&s[..36]) {
+            return Some(Z1Addr::MdnsUuid(uuid));
+        }
+    }
+    let raw = s.as_bytes();
+    if raw.is_empty() || raw.len() > 255 {
+        return None;
+    }
+    Some(Z1Addr::Host(raw.to_vec()))
+}
+
+#[allow(dead_code)]
+fn parse_fingerprint_sha256(s: &str) -> Option<[u8; 32]> {
+    let rest = s.strip_prefix("sha-256 ").or_else(|| s.strip_prefix("SHA-256 "))?;
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        out[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn format_fingerprint_sha256(b: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(95);
+    for (i, byte) in b.iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{:02X}", byte);
+    }
+    out
+}
+
+fn z1_err(reason: &str, byte_len: usize) -> String {
+    format!("Z1 decode failed: {} (len={})", reason, byte_len)
+}
+
+#[allow(dead_code)]
+fn encode_z1(kind: &str, sender_id: &str, sdp: &str) -> Option<String> {
+    let is_answer = match kind {
+        "offer" => false,
+        "answer" => true,
+        _ => return None,
+    };
+    let sender_bytes = parse_uuid_bytes(sender_id)?;
+    if sdp.is_empty() {
+        return None;
+    }
+
+    let mut m_count = 0usize;
+    let mut m_port = Z1_DEFAULT_M_PORT;
+    let mut session_id = Z1_DEFAULT_SESSION_ID.to_string();
+    let mut has_origin = false;
+    let mut group_mid: Option<String> = None;
+    let mut mid: Option<String> = None;
+    let mut emit_ice_trickle = false;
+    let mut ufrag: Option<String> = None;
+    let mut pwd: Option<String> = None;
+    let mut fp_bytes: Option<[u8; 32]> = None;
+    let mut setup_code: Option<u8> = None;
+    let mut sctp_port: Option<u16> = None;
+    let mut max_msg_size: Option<u32> = None;
+    let mut candidates: Vec<Z1Candidate> = Vec::new();
+
+    for raw_line in sdp.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("o=") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2
+                && !parts[1].is_empty()
+                && parts[1].len() <= 255
+                && parts[1].bytes().all(|b| b.is_ascii_digit())
+            {
+                if has_origin && session_id != parts[1] {
+                    return None;
+                }
+                session_id = parts[1].to_string();
+                has_origin = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("a=group:BUNDLE ") {
+            let gm = rest.trim();
+            if gm.is_empty() || gm.len() > 255 || !is_compact_ascii(gm) {
+                return None;
+            }
+            if group_mid.as_deref().is_some_and(|prev| prev != gm) {
+                return None;
+            }
+            group_mid = Some(gm.to_string());
+        } else if line.starts_with("m=") {
+            m_count += 1;
+            if m_count > 1 {
+                return None;
+            }
+            let rest = line.strip_prefix("m=application ")?;
+            let port_str = rest.strip_suffix(" UDP/DTLS/SCTP webrtc-datachannel")?;
+            if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            m_port = port_str.parse::<u16>().ok()?;
+        } else if line.starts_with("a=sctpmap:") {
+            return None;
+        } else if let Some(uf) = line.strip_prefix("a=ice-ufrag:") {
+            if !is_ice_char_str(uf, 4, 255) {
+                return None;
+            }
+            if ufrag.as_deref().is_some_and(|prev| prev != uf) {
+                return None;
+            }
+            ufrag = Some(uf.to_string());
+        } else if let Some(pw) = line.strip_prefix("a=ice-pwd:") {
+            if !is_ice_char_str(pw, 22, 255) {
+                return None;
+            }
+            if pwd.as_deref().is_some_and(|prev| prev != pw) {
+                return None;
+            }
+            pwd = Some(pw.to_string());
+        } else if let Some(opts) = line.strip_prefix("a=ice-options:") {
+            if opts.split_whitespace().any(|tok| tok == "trickle") {
+                emit_ice_trickle = true;
+            }
+        } else if let Some(fp) = line.strip_prefix("a=fingerprint:") {
+            let parsed = parse_fingerprint_sha256(fp)?;
+            if fp_bytes.is_some_and(|prev| prev != parsed) {
+                return None;
+            }
+            fp_bytes = Some(parsed);
+        } else if let Some(s_val) = line.strip_prefix("a=setup:") {
+            let code = match s_val.trim() {
+                "actpass" => 0u8,
+                "active" => 1u8,
+                "passive" => 2u8,
+                _ => return None,
+            };
+            if setup_code.is_some_and(|prev| prev != code) {
+                return None;
+            }
+            setup_code = Some(code);
+        } else if let Some(m_val) = line.strip_prefix("a=mid:") {
+            let m_trim = m_val.trim();
+            if m_trim.is_empty() || m_trim.len() > 255 || !is_compact_ascii(m_trim) {
+                return None;
+            }
+            if mid.as_deref().is_some_and(|prev| prev != m_trim) {
+                return None;
+            }
+            mid = Some(m_trim.to_string());
+        } else if let Some(sp_str) = line.strip_prefix("a=sctp-port:") {
+            let sp_trim = sp_str.trim();
+            if !sp_trim.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let sp = sp_trim.parse::<u16>().ok()?;
+            if sctp_port.is_some_and(|prev| prev != sp) {
+                return None;
+            }
+            sctp_port = Some(sp);
+        } else if let Some(mm_str) = line.strip_prefix("a=max-message-size:") {
+            let mm_trim = mm_str.trim();
+            if !mm_trim.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mm = mm_trim.parse::<u32>().ok()?;
+            if max_msg_size.is_some_and(|prev| prev != mm) {
+                return None;
+            }
+            max_msg_size = Some(mm);
+        } else if let Some(cand_str) = line.strip_prefix("a=candidate:") {
+            let cp: Vec<&str> = cand_str.split_whitespace().collect();
+            if cp.len() < 8 || cp[1] != "1" || cp[6] != "typ" {
+                return None;
+            }
+            let foundation = cp[0];
+            if foundation.is_empty() || foundation.len() > 127 || !is_compact_ascii(foundation) {
+                return None;
+            }
+            let is_tcp = if cp[2].eq_ignore_ascii_case("tcp") {
+                true
+            } else if cp[2].eq_ignore_ascii_case("udp") {
+                false
+            } else {
+                return None;
+            };
+            if !cp[3].bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let priority = cp[3].parse::<u32>().ok()?;
+            let addr = parse_z1_addr(cp[4])?;
+            if !cp[5].bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port = cp[5].parse::<u16>().ok()?;
+            let typ_code = match cp[7] {
+                "host" => 0u8,
+                "srflx" => 1u8,
+                "prflx" => 2u8,
+                "relay" => 3u8,
+                _ => return None,
+            };
+
+            let mut tcp_type_code = 0u8;
+            let mut has_tcp_type = false;
+            let mut raddr: Option<Z1Addr> = None;
+            let mut rport: Option<u16> = None;
+            let mut idx = 8usize;
+            while idx < cp.len() {
+                if idx + 1 >= cp.len() {
+                    return None;
+                }
+                let k = cp[idx];
+                let v = cp[idx + 1];
+                match k {
+                    "tcptype" => {
+                        tcp_type_code = match v {
+                            "active" => 0,
+                            "passive" => 1,
+                            "so" => 2,
+                            _ => return None,
+                        };
+                        has_tcp_type = true;
+                    }
+                    "raddr" => {
+                        raddr = Some(parse_z1_addr(v)?);
+                    }
+                    "rport" => {
+                        if !v.bytes().all(|b| b.is_ascii_digit()) {
+                            return None;
+                        }
+                        rport = Some(v.parse::<u16>().ok()?);
+                    }
+                    "generation" => {
+                        if v != "0" {
+                            return None;
+                        }
+                    }
+                    "network-id" | "network-cost" | "ufrag" => {}
+                    _ => return None,
+                }
+                idx += 2;
+            }
+            if is_tcp != has_tcp_type {
+                return None;
+            }
+            if raddr.is_some() != rport.is_some() {
+                return None;
+            }
+            let related = match (raddr, rport) {
+                (Some(a), Some(p)) => Some((a, p)),
+                _ => None,
+            };
+            candidates.push(Z1Candidate {
+                foundation: foundation.to_string(),
+                is_tcp,
+                priority,
+                addr,
+                port,
+                typ_code,
+                tcp_type_code,
+                related,
+            });
+        }
+    }
+
+    let ufrag = ufrag?;
+    let pwd = pwd?;
+    let fp_bytes = fp_bytes?;
+    let setup_code = setup_code?;
+    if m_count != 1 || candidates.len() > 255 {
+        return None;
+    }
+    if !is_answer && setup_code != 0 {
+        return None;
+    }
+    if is_answer && setup_code != 1 && setup_code != 2 {
+        return None;
+    }
+
+    let resolved_mid = mid
+        .or_else(|| group_mid.clone())
+        .unwrap_or_else(|| Z1_DEFAULT_MID.to_string());
+    if group_mid.as_deref().is_some_and(|gm| gm != resolved_mid) {
+        return None;
+    }
+    let resolved_sctp_port = sctp_port.unwrap_or(Z1_DEFAULT_SCTP_PORT);
+    let resolved_max_msg = max_msg_size.unwrap_or(Z1_DEFAULT_MAX_MSG_SIZE);
+
+    let custom_mid = resolved_mid != Z1_DEFAULT_MID;
+    let custom_sess_id = session_id != Z1_DEFAULT_SESSION_ID;
+    let custom_m_port = m_port != Z1_DEFAULT_M_PORT;
+    let has_ext = custom_mid || custom_sess_id || !emit_ice_trickle || custom_m_port;
+    let has_sctp_port = resolved_sctp_port != Z1_DEFAULT_SCTP_PORT;
+    let has_max_msg = resolved_max_msg != Z1_DEFAULT_MAX_MSG_SIZE;
+
+    let header = Z1_VERSION
+        | if is_answer { 0x04 } else { 0 }
+        | ((setup_code & 0x03) << 3)
+        | if has_ext { 0x20 } else { 0 }
+        | if has_sctp_port { 0x40 } else { 0 }
+        | if has_max_msg { 0x80 } else { 0 };
+
+    let mut out = Vec::with_capacity(256);
+    out.push(header);
+    out.extend_from_slice(&sender_bytes);
+    out.extend_from_slice(&fp_bytes);
+    if has_sctp_port {
+        out.extend_from_slice(&resolved_sctp_port.to_be_bytes());
+    }
+    if has_max_msg {
+        out.extend_from_slice(&resolved_max_msg.to_be_bytes());
+    }
+    if has_ext {
+        let ext_flags = if custom_mid { 0x01 } else { 0 }
+            | if custom_sess_id { 0x02 } else { 0 }
+            | if emit_ice_trickle { 0x04 } else { 0 }
+            | if custom_m_port { 0x08 } else { 0 };
+        out.push(ext_flags);
+        if custom_mid {
+            out.push(resolved_mid.len() as u8);
+            out.extend_from_slice(resolved_mid.as_bytes());
+        }
+        if custom_sess_id {
+            out.push(session_id.len() as u8);
+            out.extend_from_slice(session_id.as_bytes());
+        }
+        if custom_m_port {
+            out.extend_from_slice(&m_port.to_be_bytes());
+        }
+    }
+    out.push(ufrag.len() as u8);
+    out.extend_from_slice(ufrag.as_bytes());
+    out.push(pwd.len() as u8);
+    out.extend_from_slice(pwd.as_bytes());
+    out.push(candidates.len() as u8);
+
+    for c in &candidates {
+        let c_flags = (c.addr.kind() & 0x03)
+            | if c.is_tcp { 0x04 } else { 0 }
+            | ((c.typ_code & 0x03) << 3)
+            | ((if c.is_tcp { c.tcp_type_code & 0x03 } else { 0 }) << 5)
+            | if c.related.is_some() { 0x80 } else { 0 };
+        out.push(c_flags);
+
+        let numeric_foundation = if c.foundation.bytes().all(|b| b.is_ascii_digit())
+            && (c.foundation == "0" || !c.foundation.starts_with('0'))
+        {
+            c.foundation.parse::<u32>().ok()
+        } else {
+            None
+        };
+        if let Some(fnum) = numeric_foundation {
+            out.push(0x80);
+            out.extend_from_slice(&fnum.to_be_bytes());
+        } else {
+            out.push((c.foundation.len() as u8) & 0x7f);
+            out.extend_from_slice(c.foundation.as_bytes());
+        }
+        out.extend_from_slice(&c.priority.to_be_bytes());
+        c.addr.write_to(&mut out);
+        out.extend_from_slice(&c.port.to_be_bytes());
+        if let Some((ref raddr, rport)) = c.related {
+            out.push(raddr.kind() & 0x03);
+            raddr.write_to(&mut out);
+            out.extend_from_slice(&rport.to_be_bytes());
+        }
+    }
+
+    if out.len() > MAX_Z1_BYTES {
+        return None;
+    }
+    Some(format!("{}{}", COMPACT_SIGNAL_PREFIX, URL_SAFE_NO_PAD.encode(out)))
+}
+
+fn decode_z1(b64: &str) -> Result<String, String> {
+    if b64.is_empty()
+        || !b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(z1_err("bad_base64url", b64.len()));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(b64.as_bytes())
+        .map_err(|_| z1_err("bad_base64url", b64.len()))?;
+    let total = bytes.len();
+    if !(52..=MAX_Z1_BYTES).contains(&total) {
+        return Err(z1_err("bad_length", total));
+    }
+
+    let mut offset = 0usize;
+    let read_u8 = |off: &mut usize| -> Result<u8, String> {
+        if *off + 1 > total {
+            return Err(z1_err("truncated", total));
+        }
+        let v = bytes[*off];
+        *off += 1;
+        Ok(v)
+    };
+    let read_u16 = |off: &mut usize| -> Result<u16, String> {
+        if *off + 2 > total {
+            return Err(z1_err("truncated", total));
+        }
+        let v = u16::from_be_bytes([bytes[*off], bytes[*off + 1]]);
+        *off += 2;
+        Ok(v)
+    };
+    let read_u32 = |off: &mut usize| -> Result<u32, String> {
+        if *off + 4 > total {
+            return Err(z1_err("truncated", total));
+        }
+        let v = u32::from_be_bytes([
+            bytes[*off],
+            bytes[*off + 1],
+            bytes[*off + 2],
+            bytes[*off + 3],
+        ]);
+        *off += 4;
+        Ok(v)
+    };
+    let read_ascii = |off: &mut usize, len: usize| -> Result<String, String> {
+        if *off + len > total {
+            return Err(z1_err("truncated", total));
+        }
+        let slice = &bytes[*off..*off + len];
+        if !slice.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
+            return Err(z1_err("bad_ascii", total));
+        }
+        *off += len;
+        std::str::from_utf8(slice)
+            .map(|s| s.to_string())
+            .map_err(|_| z1_err("bad_ascii", total))
+    };
+    let read_addr = |off: &mut usize, kind: u8| -> Result<Z1Addr, String> {
+        match kind {
+            0 => {
+                if *off + 4 > total {
+                    return Err(z1_err("truncated", total));
+                }
+                let mut a = [0u8; 4];
+                a.copy_from_slice(&bytes[*off..*off + 4]);
+                *off += 4;
+                Ok(Z1Addr::Ipv4(a))
+            }
+            1 => {
+                if *off + 16 > total {
+                    return Err(z1_err("truncated", total));
+                }
+                let mut a = [0u8; 16];
+                a.copy_from_slice(&bytes[*off..*off + 16]);
+                *off += 16;
+                Ok(Z1Addr::Ipv6(a))
+            }
+            2 => {
+                if *off + 16 > total {
+                    return Err(z1_err("truncated", total));
+                }
+                let mut a = [0u8; 16];
+                a.copy_from_slice(&bytes[*off..*off + 16]);
+                *off += 16;
+                Ok(Z1Addr::MdnsUuid(a))
+            }
+            3 => {
+                let h_len = read_u8(off)? as usize;
+                if h_len == 0 {
+                    return Err(z1_err("bad_host_len", total));
+                }
+                if *off + h_len > total {
+                    return Err(z1_err("truncated", total));
+                }
+                let slice = &bytes[*off..*off + h_len];
+                let s = std::str::from_utf8(slice).map_err(|_| z1_err("bad_utf8", total))?;
+                if s.is_empty() || s.bytes().any(|b| b.is_ascii_whitespace()) {
+                    return Err(z1_err("bad_host", total));
+                }
+                *off += h_len;
+                Ok(Z1Addr::Host(slice.to_vec()))
+            }
+            _ => Err(z1_err("bad_addr_kind", total)),
+        }
+    };
+
+    let header = read_u8(&mut offset)?;
+    if (header & 0x03) != Z1_VERSION {
+        return Err(z1_err("bad_version", total));
+    }
+    let is_answer = (header & 0x04) != 0;
+    let setup_code = (header >> 3) & 0x03;
+    let setup_str = match setup_code {
+        0 => "actpass",
+        1 => "active",
+        2 => "passive",
+        _ => return Err(z1_err("bad_setup", total)),
+    };
+    if !is_answer && setup_code != 0 {
+        return Err(z1_err("offer_requires_actpass", total));
+    }
+    if is_answer && setup_code != 1 && setup_code != 2 {
+        return Err(z1_err("answer_forbids_actpass", total));
+    }
+    let has_ext = (header & 0x20) != 0;
+    let has_sctp_port = (header & 0x40) != 0;
+    let has_max_msg = (header & 0x80) != 0;
+
+    if offset + 16 > total {
+        return Err(z1_err("truncated", total));
+    }
+    let mut sender_arr = [0u8; 16];
+    sender_arr.copy_from_slice(&bytes[offset..offset + 16]);
+    offset += 16;
+    let sender_id = format_uuid_bytes(&sender_arr);
+
+    if offset + 32 > total {
+        return Err(z1_err("truncated", total));
+    }
+    let mut fp_arr = [0u8; 32];
+    fp_arr.copy_from_slice(&bytes[offset..offset + 32]);
+    offset += 32;
+    let fingerprint = format_fingerprint_sha256(&fp_arr);
+
+    let sctp_port = if has_sctp_port {
+        read_u16(&mut offset)?
+    } else {
+        Z1_DEFAULT_SCTP_PORT
+    };
+    let max_msg_size = if has_max_msg {
+        read_u32(&mut offset)?
+    } else {
+        Z1_DEFAULT_MAX_MSG_SIZE
+    };
+
+    let mut mid = Z1_DEFAULT_MID.to_string();
+    let mut session_id = Z1_DEFAULT_SESSION_ID.to_string();
+    let mut emit_ice_trickle = true;
+    let mut m_port = Z1_DEFAULT_M_PORT;
+    if has_ext {
+        let ext_flags = read_u8(&mut offset)?;
+        if (ext_flags & 0xf0) != 0 {
+            return Err(z1_err("bad_ext_flags", total));
+        }
+        if (ext_flags & 0x01) != 0 {
+            let mid_len = read_u8(&mut offset)? as usize;
+            if mid_len == 0 {
+                return Err(z1_err("bad_mid_len", total));
+            }
+            mid = read_ascii(&mut offset, mid_len)?;
+        }
+        if (ext_flags & 0x02) != 0 {
+            let s_len = read_u8(&mut offset)? as usize;
+            if s_len == 0 {
+                return Err(z1_err("bad_sess_len", total));
+            }
+            session_id = read_ascii(&mut offset, s_len)?;
+            if !session_id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(z1_err("bad_sess_id", total));
+            }
+        }
+        emit_ice_trickle = (ext_flags & 0x04) != 0;
+        if (ext_flags & 0x08) != 0 {
+            m_port = read_u16(&mut offset)?;
+        }
+    }
+
+    let ufrag_len = read_u8(&mut offset)? as usize;
+    if ufrag_len < 4 {
+        return Err(z1_err("bad_ufrag_len", total));
+    }
+    let ufrag = read_ascii(&mut offset, ufrag_len)?;
+    if !is_ice_char_str(&ufrag, 4, 255) {
+        return Err(z1_err("bad_ufrag", total));
+    }
+
+    let pwd_len = read_u8(&mut offset)? as usize;
+    if pwd_len < 22 {
+        return Err(z1_err("bad_pwd_len", total));
+    }
+    let pwd = read_ascii(&mut offset, pwd_len)?;
+    if !is_ice_char_str(&pwd, 22, 255) {
+        return Err(z1_err("bad_pwd", total));
+    }
+
+    let cand_count = read_u8(&mut offset)? as usize;
+    let mut cand_lines = Vec::with_capacity(cand_count);
+    let mut all_ipv6 = cand_count > 0;
+    for _ in 0..cand_count {
+        let c_flags = read_u8(&mut offset)?;
+        let addr_kind = c_flags & 0x03;
+        let is_tcp = (c_flags & 0x04) != 0;
+        let typ_str = match (c_flags >> 3) & 0x03 {
+            0 => "host",
+            1 => "srflx",
+            2 => "prflx",
+            _ => "relay",
+        };
+        let tcp_code = (c_flags >> 5) & 0x03;
+        let has_rel = (c_flags & 0x80) != 0;
+        if is_tcp && tcp_code == 3 {
+            return Err(z1_err("bad_tcptype", total));
+        }
+        if !is_tcp && tcp_code != 0 {
+            return Err(z1_err("bad_udp_tcptype", total));
+        }
+        if addr_kind != 1 {
+            all_ipv6 = false;
+        }
+
+        let f_tag = read_u8(&mut offset)?;
+        let foundation = if (f_tag & 0x80) != 0 {
+            if f_tag != 0x80 {
+                return Err(z1_err("bad_foundation_tag", total));
+            }
+            read_u32(&mut offset)?.to_string()
+        } else {
+            if f_tag == 0 {
+                return Err(z1_err("bad_foundation_len", total));
+            }
+            read_ascii(&mut offset, f_tag as usize)?
+        };
+        let priority = read_u32(&mut offset)?;
+        let addr = read_addr(&mut offset, addr_kind)?;
+        let port = read_u16(&mut offset)?;
+
+        let mut line = format!(
+            "a=candidate:{} 1 {} {} {} {} typ {}",
+            foundation,
+            if is_tcp { "tcp" } else { "udp" },
+            priority,
+            addr.format(),
+            port,
+            typ_str
+        );
+        if has_rel {
+            let r_kind = read_u8(&mut offset)?;
+            let r_addr = read_addr(&mut offset, r_kind)?;
+            let r_port = read_u16(&mut offset)?;
+            line.push_str(&format!(" raddr {} rport {}", r_addr.format(), r_port));
+        }
+        if is_tcp {
+            let tcp_str = match tcp_code {
+                0 => "active",
+                1 => "passive",
+                _ => "so",
+            };
+            line.push_str(&format!(" tcptype {}", tcp_str));
+        }
+        line.push_str(" generation 0");
+        cand_lines.push(line);
+    }
+
+    if offset != total {
+        return Err(z1_err("trailing_bytes", total));
+    }
+
+    let c_line = if all_ipv6 {
+        "c=IN IP6 ::"
+    } else {
+        "c=IN IP4 0.0.0.0"
+    };
+    let mut sdp_lines = vec![
+        "v=0".to_string(),
+        format!("o=- {} 2 IN IP4 127.0.0.1", session_id),
+        "s=-".to_string(),
+        "t=0 0".to_string(),
+        format!("a=group:BUNDLE {}", mid),
+        "a=msid-semantic: WMS".to_string(),
+        format!("m=application {} UDP/DTLS/SCTP webrtc-datachannel", m_port),
+        c_line.to_string(),
+        format!("a=ice-ufrag:{}", ufrag),
+        format!("a=ice-pwd:{}", pwd),
+    ];
+    if emit_ice_trickle {
+        sdp_lines.push("a=ice-options:trickle".to_string());
+    }
+    sdp_lines.push(format!("a=fingerprint:sha-256 {}", fingerprint));
+    sdp_lines.push(format!("a=setup:{}", setup_str));
+    sdp_lines.push(format!("a=mid:{}", mid));
+    sdp_lines.push(format!("a=sctp-port:{}", sctp_port));
+    sdp_lines.push(format!("a=max-message-size:{}", max_msg_size));
+    sdp_lines.extend(cand_lines);
+
+    let mut sdp = sdp_lines.join("\r\n");
+    sdp.push_str("\r\n");
+
+    let payload = serde_json::json!({
+        "type": if is_answer { "answer" } else { "offer" },
+        "senderId": sender_id,
+        "sdp": sdp,
+    });
+    Ok(format!("{}{}", SIGNAL_PREFIX, payload))
+}
+
 fn encode_qr_payload(raw: &str) -> String {
-    if raw.starts_with(COMPRESSED_SIGNAL_PREFIX) {
+    if raw.starts_with(COMPACT_SIGNAL_PREFIX) || raw.starts_with(COMPRESSED_SIGNAL_PREFIX) {
         return raw.to_string();
     }
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
@@ -381,7 +1216,9 @@ fn encode_qr_payload(raw: &str) -> String {
 
 fn decode_handshake_payload(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if let Some(b64) = trimmed.strip_prefix(COMPRESSED_SIGNAL_PREFIX) {
+    if let Some(b64) = trimmed.strip_prefix(COMPACT_SIGNAL_PREFIX) {
+        decode_z1(b64)
+    } else if let Some(b64) = trimmed.strip_prefix(COMPRESSED_SIGNAL_PREFIX) {
         let compressed = URL_SAFE_NO_PAD
             .decode(b64.as_bytes())
             .map_err(|e| format!("invalid base64url QR payload: {}", e))?;
@@ -403,7 +1240,10 @@ fn decode_handshake_payload(raw: &str) -> Result<String, String> {
     } else if trimmed.starts_with(SIGNAL_PREFIX) {
         Ok(trimmed.to_string())
     } else {
-        Err(format!("missing {} or {} prefix", SIGNAL_PREFIX, COMPRESSED_SIGNAL_PREFIX))
+        Err(format!(
+            "missing {}, {}, or {} prefix",
+            COMPACT_SIGNAL_PREFIX, SIGNAL_PREFIX, COMPRESSED_SIGNAL_PREFIX
+        ))
     }
 }
 
@@ -880,12 +1720,24 @@ async fn call_async_string_with_opt(
     name: &str,
     arg: Option<&str>,
     prefer_mycelium_v6: bool,
+    compact_z1: bool,
 ) -> Result<String, String> {
     let (bridge, func) = bridge_method(name)?;
-    let opt = JsValue::from_bool(prefer_mycelium_v6);
+    let opt = js_sys::Object::new();
+    let _ = Reflect::set(
+        &opt,
+        &JsValue::from_str("preferMyceliumV6"),
+        &JsValue::from_bool(prefer_mycelium_v6),
+    );
+    let _ = Reflect::set(
+        &opt,
+        &JsValue::from_str("compactZ1"),
+        &JsValue::from_bool(compact_z1),
+    );
+    let opt_val: JsValue = opt.into();
     let promise_val = match arg {
-        Some(a) => func.call2(&bridge, &JsValue::from_str(a), &opt),
-        None => func.call1(&bridge, &opt),
+        Some(a) => func.call2(&bridge, &JsValue::from_str(a), &opt_val),
+        None => func.call1(&bridge, &opt_val),
     }
     .map_err(|e| format!("{}() failed: {}", name, format_js_error(e)))?;
     let promise: Promise = promise_val
@@ -2025,7 +2877,7 @@ pub fn P2pConnectButton(
                                         qr_error.set(None);
                                         qr_svg.set(String::new());
                                         qr_raw.set(String::new());
-                                        match call_async_string_with_opt("createOffer", None, use_mycelium).await {
+                                        match call_async_string_with_opt("createOffer", None, use_mycelium, true).await {
                                             Ok(offer) => {
                                                 let qr_payload = encode_qr_payload(&offer);
                                                 match render_qr_svg(&qr_payload) {
@@ -2073,7 +2925,7 @@ pub fn P2pConnectButton(
                                                         if classify_clipboard(&decoded, &own_id) != ClipboardKind::ForeignOffer {
                                                             qr_error.set(Some(ModalError::ScanError("expected peer Offer QR".to_string())));
                                                         } else {
-                                                            match call_async_string_with_opt("acceptOffer", Some(&decoded), use_mycelium).await {
+                                                            match call_async_string_with_opt("acceptOffer", Some(&decoded), use_mycelium, true).await {
                                                                 Ok(answer) => {
                                                                     let qr_payload = encode_qr_payload(&answer);
                                                                     match render_qr_svg(&qr_payload) {
@@ -2530,5 +3382,223 @@ mod tests {
             }
         }
         assert_eq!(decoded_count, entries.len());
+    }
+
+    #[test]
+    fn z1_roundtrip_realistic_offer_passthrough_and_qr_classification() {
+        let raw = realistic_sdp_offer();
+        let json = raw.strip_prefix(SIGNAL_PREFIX).unwrap();
+        let parsed: RtcSignalPayload = serde_json::from_str(json).unwrap();
+        let z1 = encode_z1(&parsed.kind, &parsed.sender_id, &parsed.sdp)
+            .expect("realistic offer should encode as Z1");
+        assert!(z1.starts_with(COMPACT_SIGNAL_PREFIX));
+        // encode_qr_payload must pass Z1: through verbatim (no RTCZ wrapping).
+        assert_eq!(encode_qr_payload(&z1), z1);
+
+        let rtcz = encode_qr_payload(&raw);
+        assert!(
+            z1.len() < rtcz.len(),
+            "expected Z1 ({}) < RTCZ ({})",
+            z1.len(),
+            rtcz.len()
+        );
+        // Foreign vs Own classification works directly on Z1:
+        assert_eq!(
+            classify_clipboard(&z1, "00000000-0000-4000-8000-000000000001"),
+            ClipboardKind::ForeignOffer
+        );
+        assert_eq!(
+            classify_clipboard(&z1, &parsed.sender_id),
+            ClipboardKind::OwnOffer
+        );
+
+        let decoded_str = decode_handshake_payload(&z1).expect("Z1 should decode");
+        let decoded_json = decoded_str.strip_prefix(SIGNAL_PREFIX).unwrap();
+        let decoded: RtcSignalPayload = serde_json::from_str(decoded_json).unwrap();
+        assert_eq!(decoded.kind, "offer");
+        assert_eq!(decoded.sender_id, parsed.sender_id);
+        assert!(decoded.sdp.ends_with("\r\n"));
+        assert!(!decoded.sdp.replace("\r\n", "").contains('\n'));
+        assert!(decoded.sdp.contains("c=IN IP4 0.0.0.0\r\n"));
+        assert!(decoded.sdp.contains("a=setup:actpass\r\n"));
+        assert!(decoded.sdp.contains("a=mid:0\r\n"));
+        assert!(decoded.sdp.contains("a=sctp-port:5000\r\n"));
+        assert!(decoded.sdp.contains("a=max-message-size:262144\r\n"));
+        assert!(decoded.sdp.contains("412:ab34:cd56:ef78:1234:5678:9abc:def0 56791 typ host"));
+        assert!(decoded.sdp.contains("a1b2c3d4-e5f6-4789-a012-3456789abcde.local 56792 typ host"));
+        assert!(decoded.sdp.contains("tcptype active"));
+
+        // Re-encoding decoded SDP yields the exact same Z1 string (canonical).
+        let z1_again = encode_z1(&decoded.kind, &decoded.sender_id, &decoded.sdp).unwrap();
+        assert_eq!(z1_again, z1);
+    }
+
+    #[test]
+    fn z1_supports_custom_ext_fields_srflx_tcp_passive_and_ipv6_only_c_line() {
+        let sender = "12345678-1234-4234-8234-123456789abc";
+        let fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:10:20:30:40:50:60:70:80:90:A0:B0:C0:D0:E0:F0:01";
+        let answer_sdp = format!(
+            concat!(
+                "v=0\r\n",
+                "o=- 987654321012345 2 IN IP4 127.0.0.1\r\n",
+                "s=-\r\n",
+                "t=0 0\r\n",
+                "a=group:BUNDLE data\r\n",
+                "m=application 50123 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+                "c=IN IP4 192.0.2.1\r\n",
+                "a=ice-ufrag:UvWx\r\n",
+                "a=ice-pwd:abcdefghijklmnopqrstuvWX\r\n",
+                "a=fingerprint:sha-256 {fp}\r\n",
+                "a=setup:passive\r\n",
+                "a=mid:data\r\n",
+                "a=sctp-port:5005\r\n",
+                "a=max-message-size:65536\r\n",
+                "a=candidate:fndA 1 udp 1686052607 198.51.100.7 41234 typ srflx raddr 192.168.1.5 rport 54321 generation 0\r\n",
+                "a=candidate:2001 1 tcp 1518280447 192.168.1.5 9 typ host tcptype passive generation 0\r\n",
+            ),
+            fp = fp
+        );
+        let z1 = encode_z1("answer", sender, &answer_sdp).expect("custom answer should encode");
+        assert_eq!(classify_clipboard(&z1, "other"), ClipboardKind::ForeignAnswer);
+        let decoded: RtcSignalPayload = serde_json::from_str(
+            decode_handshake_payload(&z1)
+                .unwrap()
+                .strip_prefix(SIGNAL_PREFIX)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded.kind, "answer");
+        assert!(decoded.sdp.contains("o=- 987654321012345 2 IN IP4 127.0.0.1\r\n"));
+        assert!(decoded.sdp.contains("a=group:BUNDLE data\r\n"));
+        assert!(decoded.sdp.contains("m=application 50123 UDP/DTLS/SCTP webrtc-datachannel\r\n"));
+        assert!(!decoded.sdp.contains("a=ice-options:trickle"));
+        assert!(decoded.sdp.contains("a=setup:passive\r\n"));
+        assert!(decoded.sdp.contains("a=mid:data\r\n"));
+        assert!(decoded.sdp.contains("a=sctp-port:5005\r\n"));
+        assert!(decoded.sdp.contains("a=max-message-size:65536\r\n"));
+        assert!(decoded.sdp.contains("raddr 192.168.1.5 rport 54321"));
+        assert!(decoded.sdp.contains("tcptype passive"));
+
+        // IPv6-only candidate list must emit c=IN IP6 ::
+        let v6_only_sdp = format!(
+            concat!(
+                "v=0\r\n",
+                "o=- 0 2 IN IP4 127.0.0.1\r\n",
+                "s=-\r\n",
+                "t=0 0\r\n",
+                "a=group:BUNDLE 0\r\n",
+                "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+                "c=IN IP6 ::\r\n",
+                "a=ice-ufrag:Ab12\r\n",
+                "a=ice-pwd:0123456789abcdefghijkl\r\n",
+                "a=ice-options:trickle\r\n",
+                "a=fingerprint:sha-256 {fp}\r\n",
+                "a=setup:active\r\n",
+                "a=mid:0\r\n",
+                "a=sctp-port:5000\r\n",
+                "a=max-message-size:262144\r\n",
+                "a=candidate:42 1 udp 2122194687 400:abcd::1 51000 typ host generation 0\r\n",
+            ),
+            fp = fp
+        );
+        let z1_v6 = encode_z1("answer", sender, &v6_only_sdp).expect("IPv6-only answer");
+        let dec_v6: RtcSignalPayload = serde_json::from_str(
+            decode_handshake_payload(&z1_v6)
+                .unwrap()
+                .strip_prefix(SIGNAL_PREFIX)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dec_v6.sdp.contains("c=IN IP6 ::\r\n"));
+        assert!(dec_v6.sdp.contains("400:abcd::1 51000 typ host"));
+        assert!(dec_v6.sdp.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn z1_enforces_setup_roles_rejects_corrupt_inputs_and_falls_back() {
+        let sender = "550e8400-e29b-41d4-a716-446655440000";
+        let fp = "12:34:56:78:9A:BC:DE:F0:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:13:57:9B:DF:24:68:AC:E0";
+        let base_sdp = |setup: &str, ufrag: &str, pwd: &str, extra: &str| {
+            format!(
+                "v=0\r\no=- 0 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\na=ice-options:trickle\r\na=fingerprint:sha-256 {fp}\r\na=setup:{setup}\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n{extra}"
+            )
+        };
+
+        // Role enforcement on encode
+        assert!(encode_z1("offer", sender, &base_sdp("active", "abcd", "0123456789abcdefghijkl", "")).is_none());
+        assert!(encode_z1("answer", sender, &base_sdp("actpass", "abcd", "0123456789abcdefghijkl", "")).is_none());
+        // Short ufrag/pwd & oversized pwd
+        assert!(encode_z1("offer", sender, &base_sdp("actpass", "abc", "0123456789abcdefghijkl", "")).is_none());
+        assert!(encode_z1("offer", sender, &base_sdp("actpass", "abcd", "shortpwd", "")).is_none());
+        assert!(encode_z1("offer", sender, &base_sdp("actpass", "abcd", &"a".repeat(256), "")).is_none());
+        // Non-UUID senderId, legacy sctpmap, multiple m= sections
+        assert!(encode_z1("offer", "not-a-uuid", &base_sdp("actpass", "abcd", "0123456789abcdefghijkl", "")).is_none());
+        assert!(encode_z1("offer", sender, &base_sdp("actpass", "abcd", "0123456789abcdefghijkl", "a=sctpmap:5000 webrtc-datachannel\r\n")).is_none());
+        assert!(encode_z1("offer", sender, &base_sdp("actpass", "abcd", "0123456789abcdefghijkl", "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")).is_none());
+        // Non-sha-256 fingerprint
+        let sha1_sdp = base_sdp("actpass", "abcd", "0123456789abcdefghijkl", "").replace("sha-256", "sha-1");
+        assert!(encode_z1("offer", sender, &sha1_sdp).is_none());
+
+        // Corrupt/truncated/trailing/role-flipped Z1 strings on decode
+        let valid_z1 = encode_z1("offer", sender, &base_sdp("actpass", "abcd", "0123456789abcdefghijkl", "")).unwrap();
+        let valid_b64 = valid_z1.strip_prefix(COMPACT_SIGNAL_PREFIX).unwrap();
+        assert!(decode_handshake_payload("Z1:!!!bad!!!").is_err());
+        assert!(decode_handshake_payload(&format!("Z1:{}", &valid_b64[..valid_b64.len() - 4])).is_err());
+
+        let mut raw_bytes = URL_SAFE_NO_PAD.decode(valid_b64.as_bytes()).unwrap();
+        // Trailing byte
+        let mut with_extra = raw_bytes.clone();
+        with_extra.push(0);
+        let extra_err = decode_handshake_payload(&format!("Z1:{}", URL_SAFE_NO_PAD.encode(&with_extra))).unwrap_err();
+        assert!(extra_err.contains("trailing_bytes"));
+        // Wrong version
+        let mut bad_ver = raw_bytes.clone();
+        bad_ver[0] = (bad_ver[0] & !0x03) | 0x02;
+        assert!(decode_handshake_payload(&format!("Z1:{}", URL_SAFE_NO_PAD.encode(&bad_ver))).unwrap_err().contains("bad_version"));
+        // Answer with actpass
+        raw_bytes[0] = (raw_bytes[0] & !0x1c) | 0x04; // isAnswer=1, setup=0 (actpass)
+        assert!(decode_handshake_payload(&format!("Z1:{}", URL_SAFE_NO_PAD.encode(&raw_bytes))).unwrap_err().contains("answer_forbids_actpass"));
+    }
+
+    #[test]
+    fn z1_matches_js_webrtc_bridge_vector_byte_for_byte() {
+        // Exact Z1 string emitted by zsozso-common/js/webrtc_bridge.js createOffer({ compactZ1: true })
+        // for realistic_sdp_offer().
+        let js_vec = "Z1:IVUOhADim0HUpxZEZlVEAAASNFZ4mrze8BEiM0RVZneImaq7zN3u_wATV5vfJGis4A4TNDYxMTczMTQwMDQzMDA1MTMzNt3VDEFiQ2RFZkdoSWpLbCgwMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNECQCAqSBIZn5_Hv_AqAEq3dUBgHLwqXp-fh7__QAAAAAAAACrzRI0VniQ793WAYDlVSLAfn0e_wQSqzTNVu94EjRWeJq83vDd1wSAQuV291p_Hv_AqAEqAAkFgIUfrL5afh7__QAAAAAAAACrzRI0VniQ7wAJAoDHWeKFfnwe_6Gyw9Tl9keJoBI0VniavN7d2AAKNDQ1NTY2Nzc4OH57Hv8KAAAP3dkFCjU1NjY3Nzg4OTlafR7_BBKrNM1W73gSNFZ4mrze8AAJBgo2Njc3ODg5OTAwWnwe_6Gyw9Tl9keJoBI0VniavN4ACQ";
+
+        let raw = realistic_sdp_offer();
+        let parsed: RtcSignalPayload =
+            serde_json::from_str(raw.strip_prefix(SIGNAL_PREFIX).unwrap()).unwrap();
+        let rust_z1 = encode_z1(&parsed.kind, &parsed.sender_id, &parsed.sdp).unwrap();
+        assert_eq!(rust_z1, js_vec, "Rust and JS Z1 encoders must match byte-for-byte");
+
+        let decoded: RtcSignalPayload = serde_json::from_str(
+            decode_handshake_payload(js_vec)
+                .unwrap()
+                .strip_prefix(SIGNAL_PREFIX)
+                .unwrap(),
+        )
+        .unwrap();
+        let reencoded = encode_z1(&decoded.kind, &decoded.sender_id, &decoded.sdp).unwrap();
+        assert_eq!(reencoded, js_vec);
+
+        let qr_z1 = QrCode::with_error_correction_level(js_vec.as_bytes(), EcLevel::L).unwrap();
+        let qr_rtcz = QrCode::with_error_correction_level(
+            encode_qr_payload(&raw).as_bytes(),
+            EcLevel::L,
+        )
+        .unwrap();
+        assert!(qr_z1.width() < qr_rtcz.width());
+        println!(
+            "Z1 9-cand QR: Z1={}B ({:?}, {}x{}) vs RTCZ={}B ({:?}, {}x{})",
+            js_vec.len(),
+            qr_z1.version(),
+            qr_z1.width(),
+            qr_z1.width(),
+            encode_qr_payload(&raw).len(),
+            qr_rtcz.version(),
+            qr_rtcz.width(),
+            qr_rtcz.width()
+        );
     }
 }
